@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Fake gh for the workspace_pr harness: stateful pr view/create, logs every call.
+set -u
+printf 'gh %s\n' "$*" >> "${FAKE_GH_LOG:?}"
+state="${FAKE_GH_STATE:?}"
+mkdir -p "$state"
+if [[ "${1:-}" == "pr" && "${2:-}" == "view" ]]; then
+  branch="${3:-}"
+  if [[ -f "$state/${branch//\//%}.pr" ]]; then
+    printf '{"number":42,"url":"https://github.com/fixture/repo/pull/42","state":"OPEN"}\n'
+    exit 0
+  fi
+  echo "no pull requests found for branch $branch" >&2
+  exit 1
+fi
+if [[ "${1:-}" == "pr" && "${2:-}" == "create" ]]; then
+  head=""
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--head" ]]; then head="$a"; fi
+    prev="$a"
+  done
+  if [[ -z "$head" ]]; then
+    echo "fake gh: missing --head" >&2
+    exit 2
+  fi
+  touch "$state/${head//\//%}.pr"
+  echo "https://github.com/fixture/repo/pull/42"
+  exit 0
+fi
+echo "fake gh: unsupported invocation: $*" >&2
+exit 2

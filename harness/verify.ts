@@ -1,0 +1,222 @@
+/**
+ * Behavioral harness for the ovnfs-workspace extension.
+ * Loads the extension with a mock ExtensionAPI but REAL git/ovnfs processes,
+ * a real bare origin remote, and a fake stateful gh. Exercises the tools and
+ * the tool_call rewrite hook directly — no model layer involved.
+ */
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import factory from "../ovnfs-workspace.ts";
+
+const ROOT = mkdtempSync(join(tmpdir(), "omp-ws-harness-"));
+const SRC = join(ROOT, "repo");
+let failures = 0;
+
+function check(name: string, cond: boolean, extra = "") {
+	console.log(`${cond ? "PASS" : "FAIL"} ${name}${cond || !extra ? "" : ` — ${extra}`}`);
+	if (!cond) failures++;
+}
+
+function sh(command: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
+	const { promise, resolve } = Promise.withResolvers<{ code: number; stdout: string; stderr: string }>();
+	const child = spawn(command, args, { cwd, env: process.env });
+	let stdout = "";
+	let stderr = "";
+	child.stdout.on("data", d => (stdout += d));
+	child.stderr.on("data", d => (stderr += d));
+	child.on("error", error => resolve({ code: 127, stdout, stderr: stderr + error.message }));
+	child.on("close", code => resolve({ code: code ?? 1, stdout, stderr }));
+	return promise;
+}
+
+async function must(command: string, args: string[], cwd: string) {
+	const r = await sh(command, args, cwd);
+	if (r.code !== 0) throw new Error(`${command} ${args.join(" ")}: ${r.stderr || r.stdout}`);
+	return r.stdout;
+}
+
+// ---- mock ExtensionAPI ----
+const typeStub: unknown = new Proxy({}, { get: () => () => ({}) });
+const tools = new Map<string, { execute: CallableFunction }>();
+const listeners = new Map<string, CallableFunction[]>();
+const journal: unknown[] = [];
+const omp = {
+	typebox: { Type: typeStub },
+	exec: (command: string, args: string[], opts: { cwd?: string; timeout?: number } = {}) => sh(command, args, opts.cwd ?? SRC),
+	registerTool(def: { name: string }) {
+		tools.set(def.name, def as never);
+	},
+	registerCommand() {},
+	on(event: string, handler: CallableFunction) {
+		listeners.set(event, [...(listeners.get(event) ?? []), handler]);
+	},
+	appendEntry(customType: string, data: unknown) {
+		journal.push({ type: "custom", customType, data });
+	},
+	pi: {},
+};
+const piMock = await import("@oh-my-pi/pi-coding-agent");
+Object.assign(omp.pi, {
+	LspTool: piMock.LspTool,
+	Settings: piMock.Settings,
+	LSP_READONLY_ACTIONS: piMock.LSP_READONLY_ACTIONS,
+	unwrapHashlineHeaderPath: piMock.unwrapHashlineHeaderPath,
+});
+
+function makeCtx(cwd: string) {
+	return {
+		cwd,
+		agent: { kind: "main", id: "Main" },
+		hasUI: false,
+		toolContext: { toolCall: { total: 1 } },
+		sessionManager: {
+			getSessionId: () => "harness-session-0001",
+			getArtifactsDir: () => null,
+			getSessionFile: () => null,
+			getEntries: () => journal,
+		},
+		ui: { setStatus: () => {}, notify: () => {}, confirm: async () => true },
+		waitForIdle: async () => {},
+	} as never;
+}
+
+factory(omp as never);
+
+async function call(name: string, args: Record<string, unknown>, cwd: string) {
+	const tool = tools.get(name);
+	if (!tool) throw new Error(`tool not registered: ${name}`);
+	const result = await tool.execute(`call-${name}-${Date.now()}`, args, undefined, undefined, makeCtx(cwd));
+	const text = result?.content?.[0]?.text;
+	return typeof text === "string" ? text : JSON.stringify(result);
+}
+
+async function callExpectError(name: string, args: Record<string, unknown>, cwd: string) {
+	try {
+		const out = await call(name, args, cwd);
+		return { error: "", out };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error), out: "" };
+	}
+}
+
+async function hook(event: Record<string, unknown>, cwd: string) {
+	const handlers = listeners.get("tool_call") ?? [];
+	let result: unknown;
+	for (const handler of handlers) result = await handler(event, makeCtx(cwd));
+	return result as { input?: Record<string, unknown>; block?: boolean; reason?: string } | undefined;
+}
+
+// ---- fixture ----
+mkdirSync(SRC, { recursive: true });
+await must("git", ["init", "-q", "-b", "main"], SRC);
+await must("git", ["config", "user.name", "Fixture"], SRC);
+await must("git", ["config", "user.email", "fixture@example.invalid"], SRC);
+mkdirSync(join(SRC, "src"), { recursive: true });
+writeFileSync(join(SRC, "src", "main.ts"), "export const marker = 123 as const;\n");
+await must("git", ["add", "."], SRC);
+await must("git", ["commit", "-qm", "initial"], SRC);
+await must("git", ["init", "-q", "--bare", join(ROOT, "origin.git")], ROOT);
+await must("git", ["remote", "add", "origin", join(ROOT, "origin.git")], SRC);
+await must("git", ["push", "-qu", "origin", "main"], SRC);
+await must("git", ["remote", "set-head", "origin", "main"], SRC);
+writeFileSync(join(SRC, "untracked.txt"), "source dirty\n");
+process.env.FAKE_GH_LOG = join(ROOT, "gh.log");
+process.env.FAKE_GH_STATE = join(ROOT, "gh-state");
+process.env.PATH = `/home/artur/pet_projects/omp-ovnfs-workspace/harness/bin:${process.env.PATH}`;
+
+const registryDir = `${process.env.HOME}/.omp/agent/ovnfs-workspaces`;
+const ctx = SRC;
+
+// ---------- Scenario A: current base lifecycle + PR ----------
+console.log("== scenario A: current base, rewrite hook, workspace_pr, finish ==");
+const startA = await call("workspace_start", { task: "alpha" }, ctx);
+check("A start active", startA.includes("Workspace active:"), startA);
+const checkoutA = startA.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
+check("A checkout under ~/checkouts", checkoutA.startsWith(`${process.env.HOME}/checkouts/omp-ws-alpha`), checkoutA);
+check("A untracked baseline visible", existsSync(join(checkoutA, "untracked.txt")), "base 'current' must carry the dirty source state");
+
+// rewrite hook: read/bash/write behavior while active
+const readRewrite = await hook({ toolName: "read", input: { path: "src/main.ts" } }, ctx);
+check("A read path rewritten", typeof readRewrite?.input?.path === "string" && (readRewrite.input.path as string).startsWith(checkoutA), JSON.stringify(readRewrite));
+const bashRewrite = await hook({ toolName: "bash", input: { command: "pwd" } }, ctx);
+check("A bash cwd rewrite", typeof bashRewrite?.input?.command === "string" && (bashRewrite.input.command as string).includes(`cd -- '${checkoutA}'`), JSON.stringify(bashRewrite));
+const primaryWrite = await hook({ toolName: "write", input: { path: join(SRC, "src", "main.ts"), content: "x" } }, ctx);
+check("A primary write blocked", primaryWrite?.block === true && /Primary checkout protected/.test(primaryWrite.reason ?? ""), JSON.stringify(primaryWrite));
+
+// registry written
+const registryFiles = () => (existsSync(registryDir) ? readdirSync(registryDir).filter(f => f.endsWith(".json")) : []);
+const wsA = checkoutA.split("/").pop() ?? "";
+check("A registry file exists", registryFiles().includes(`${wsA}.json`), registryFiles().join(","));
+const rowA = JSON.parse(readFileSync(join(registryDir, `${wsA}.json`), "utf8"));
+check("A registry owner", rowA.owner === "harness-session-0001", rowA.owner);
+check("A registry branch", typeof rowA.branch === "string" && rowA.branch.startsWith("ws/alpha"), rowA.branch);
+
+// dirty protection: workspace_pr must refuse with uncommitted changes
+writeFileSync(join(checkoutA, "feature.ts"), "export const feature = 1;\n");
+const prDirty = await callExpectError("workspace_pr", {}, ctx);
+check("A pr refuses dirty", /Uncommitted task changes/.test(prDirty.error), prDirty.error || prDirty.out);
+
+// commit inside checkout, then pr succeeds
+await must("git", ["add", "feature.ts"], checkoutA);
+await must("git", ["commit", "-qm", "add feature"], checkoutA);
+const prA = await call("workspace_pr", { title: "Alpha feature", body: "test body" }, ctx);
+check("A pr created", prA.includes("Created PR #42") && prA.includes("https://github.com/fixture/repo/pull/42"), prA);
+const remoteBranches = await must("git", ["ls-remote", "--heads", "origin"], SRC);
+check("A branch pushed to origin", remoteBranches.includes(rowA.branch), remoteBranches);
+check("A still active after pr", prA.includes("Workspace stays active"), prA);
+const rowA2 = JSON.parse(readFileSync(join(registryDir, `${wsA}.json`), "utf8"));
+check("A registry pr recorded", rowA2.pr?.number === 42 && rowA2.pr?.url.includes("/pull/42"), JSON.stringify(rowA2.pr ?? null));
+
+// idempotent second call reports existing PR
+const prA2 = await call("workspace_pr", {}, ctx);
+check("A pr idempotent", prA2.includes("Existing PR #42"), prA2);
+
+// list shows the workspace with PR
+const listA = await call("workspace_list", {}, ctx);
+check("A list shows workspace", listA.includes("omp-ws-alpha") && listA.includes("this session") && listA.includes("PR #42"), listA);
+
+// finish keep-branch: branch preserved in source, checkout removed, registry cleaned
+const finishA = await call("workspace_finish", { action: "keep-branch" }, ctx);
+check("A finish removes workspace", finishA.includes("Workspace removed"), finishA);
+check("A registry cleaned", !registryFiles().includes(`${wsA}.json`), registryFiles().join(","));
+const sourceBranchTip = (await must("git", ["rev-parse", "--verify", `refs/heads/${rowA.branch}`], SRC)).trim();
+const checkoutHead = remoteBranches.match(new RegExp(`([0-9a-f]{40})\\s+refs/heads/${rowA.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`))?.[1];
+check("A branch preserved in source", sourceBranchTip.length === 40 && (!checkoutHead || checkoutHead === sourceBranchTip), `${sourceBranchTip} vs ${checkoutHead}`);
+
+// ---------- Scenario B: origin base excludes untracked ----------
+console.log("== scenario B: base origin ==");
+const startB = await call("workspace_start", { task: "beta", base: "origin" }, ctx);
+const checkoutB = startB.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
+check("B started", checkoutB.includes("omp-ws-beta"), startB);
+check("B untracked absent", !existsSync(join(checkoutB, "untracked.txt")), "rev-based checkout must drop untracked nonignored files");
+const headB = (await must("git", ["rev-parse", "HEAD"], checkoutB)).trim();
+const originTip = (await must("git", ["rev-parse", "origin/main"], SRC)).trim();
+check("B head at origin tip", headB === originTip, `${headB} vs ${originTip}`);
+const finishB = await call("workspace_finish", { action: "keep-branch" }, ctx);
+check("B finish clean", finishB.includes("no task commits"), finishB);
+
+// ---------- Scenario C: take carries a chosen file ----------
+console.log("== scenario C: base origin + take ==");
+const startC = await call("workspace_start", { task: "gamma", base: "origin", take: ["untracked.txt"] }, ctx);
+const checkoutC = startC.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
+check("C started", checkoutC.includes("omp-ws-gamma"), startC);
+check("C taken file present", existsSync(join(checkoutC, "untracked.txt")) && readFileSync(join(checkoutC, "untracked.txt"), "utf8") === "source dirty\n", "take must carry exact content");
+const finishC = await call("workspace_finish", { action: "keep-branch" }, ctx);
+check("C finish clean despite taken file", finishC.includes("Workspace removed"), finishC);
+
+// ---------- Scenario D: misuse guards ----------
+console.log("== scenario D: misuse guards ==");
+const badBase = await callExpectError("workspace_start", { task: "delta", base: "-rf" }, ctx);
+check("D option injection rejected", /not an option/.test(badBase.error), badBase.error);
+const badRev = await callExpectError("workspace_start", { task: "delta", base: "refs/does-not-exist" }, ctx);
+check("D unknown rev rejected", /Cannot resolve base revision/.test(badRev.error), badRev.error);
+const takeWithoutRev = await callExpectError("workspace_start", { task: "delta", take: ["x"] }, ctx);
+check("D take requires rev", /take requires a rev-based start/.test(takeWithoutRev.error), takeWithoutRev.error);
+const badTake = await callExpectError("workspace_start", { task: "delta", base: "origin", take: ["../escape"] }, ctx);
+check("D take traversal rejected", /Unsafe take path/.test(badTake.error), badTake.error);
+
+console.log(`\n${failures === 0 ? "ALL PASS" : `${failures} FAILURES`} (fixture ${ROOT})`);
+process.exit(failures === 0 ? 0 : 1);
