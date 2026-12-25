@@ -128,7 +128,7 @@ writeFileSync(join(SRC, "untracked.txt"), "source dirty\n");
 appendFileSync(join(SRC, "src", "main.ts"), "// user uncommitted edit\n");
 process.env.FAKE_GH_LOG = join(ROOT, "gh.log");
 process.env.FAKE_GH_STATE = join(ROOT, "gh-state");
-process.env.PATH = `/home/artur/pet_projects/omp-ovnfs-workspace/harness/bin:${process.env.PATH}`;
+process.env.PATH = `${import.meta.dir}/bin:${process.env.PATH}`;
 
 const registryDir = `${process.env.HOME}/.omp/agent/ovnfs-workspaces`;
 const ctx = SRC;
