@@ -50,30 +50,13 @@ the registry and shows up in every window attached to the host.
 
 ![OMP Workspaces widget card](docs/widget-card.png)
 
-### Session sidebar
-
-With vertical tabs / the Rail layout, the window half also mounts a
-**Workspaces** list into the session sidebar (`sidebar.panel`), below the
-tab list: the same workspace rows — state dot, task, project, PR number,
-age — with a heading `Workspaces · A/N active · M missing`. Click a row to
-open its PR (or copy its checkout path when it has none); click the heading
-to open the panel tab. The list updates every 5 seconds from the registry.
-
-In horizontal-tab layouts the sidebar is hidden by Tern itself; the panel
-tab and the widget cover those. The sidebar mount is the supported
-integration point: Tern's plugin API does not let a plugin replace the
-session/tab rows of the sidebar, only mount its own block there.
-
-![OMP Workspaces in the session sidebar](docs/sidebar.png)
-
 ### Remote windows
 
-A plugin's **window half** (commands, key bindings, the sidebar mount) runs
-on the machine showing the Tern window; its **host half** (the panel block,
-the widget) runs where the panes do. For a window attached to a remote host
-the widget and panel come from the host, and the window half talks to the
-host half over host messages (`cx.hosts:send(nil, { op = "rows" })`), so
-the sidebar list shows the registry of the host whose panes are shown.
+A plugin's **window half** (commands, key bindings) runs on the machine
+showing the Tern window; its **host half** (the panel block, the widget)
+runs where the panes do. For a window attached to a remote host the widget
+and panel come from the host; the click opens the panel as a tab of the
+current host.
 
 Install the plugin on **both** machines to get the full UI remotely:
 
@@ -85,8 +68,8 @@ tern plugin install github.com/Nie1iX/omp-ovnfs-workspace/tern-plugin
 ```
 
 Without it on the window machine, the host half still shows the panel block
-and widget, but window-side actions (click on the widget, palette command,
-sidebar) are absent there.
+and widget, but window-side actions (click on the widget, palette command)
+are absent there.
 
 ## Requirements
 
