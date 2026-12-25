@@ -5,7 +5,7 @@
  * the tool_call rewrite hook directly — no model layer involved.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,6 +123,7 @@ await must("git", ["remote", "add", "origin", join(ROOT, "origin.git")], SRC);
 await must("git", ["push", "-qu", "origin", "main"], SRC);
 await must("git", ["remote", "set-head", "origin", "main"], SRC);
 writeFileSync(join(SRC, "untracked.txt"), "source dirty\n");
+appendFileSync(join(SRC, "src", "main.ts"), "// user uncommitted edit\n");
 process.env.FAKE_GH_LOG = join(ROOT, "gh.log");
 process.env.FAKE_GH_STATE = join(ROOT, "gh-state");
 process.env.PATH = `/home/artur/pet_projects/omp-ovnfs-workspace/harness/bin:${process.env.PATH}`;
@@ -206,6 +207,26 @@ check("C started", checkoutC.includes("omp-ws-gamma"), startC);
 check("C taken file present", existsSync(join(checkoutC, "untracked.txt")) && readFileSync(join(checkoutC, "untracked.txt"), "utf8") === "source dirty\n", "take must carry exact content");
 const finishC = await call("workspace_finish", { action: "keep-branch" }, ctx);
 check("C finish clean despite taken file", finishC.includes("Workspace removed"), finishC);
+
+// ---------- Scenario E: phantom baseline dirt must not block finish ----------
+console.log("== scenario E: user baseline dirt is not task dirt ==");
+const startE = await call("workspace_start", { task: "echo" }, ctx);
+check("E started", startE.includes("Workspace active:"), startE);
+const finishE = await call("workspace_finish", { action: "keep-branch" }, ctx);
+check("E finish clean despite dirty tracked baseline", finishE.includes("Workspace removed"), finishE);
+
+// ---------- Scenario F: agent edit of a baseline-dirty file IS task dirt ----------
+console.log("== scenario F: agent edit on dirty baseline is dirt ==");
+const startF = await call("workspace_start", { task: "foxtrot" }, ctx);
+const checkoutF = startF.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
+check("F started", checkoutF.includes("omp-ws-foxtrot"), startF);
+appendFileSync(join(checkoutF, "src", "main.ts"), "// agent edit\n");
+const finishF = await callExpectError("workspace_finish", { action: "keep-branch" }, ctx);
+check("F finish refuses agent dirt", /uncommitted task changes/i.test(finishF.error) && finishF.error.includes("src/main.ts"), finishF.error || finishF.out);
+await must("git", ["add", "src/main.ts"], checkoutF);
+await must("git", ["commit", "-qm", "agent change"], checkoutF);
+const finishF2 = await call("workspace_finish", { action: "keep-branch" }, ctx);
+check("F finish passes after commit", finishF2.includes("Workspace removed"), finishF2);
 
 // ---------- Scenario D: misuse guards ----------
 console.log("== scenario D: misuse guards ==");

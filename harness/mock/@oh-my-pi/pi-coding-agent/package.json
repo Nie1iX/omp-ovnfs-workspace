@@ -3,8 +3,8 @@
   "version": "0.0.0-mock",
   "type": "module",
   "exports": {
-    ".": "./index.js",
-    "./commit/selective/prelude-definition": "./prelude.js",
-    "./lsp/client": "./lsp-client.js"
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./commit/selective/prelude-definition": { "types": "./prelude.d.ts", "default": "./prelude.js" },
+    "./lsp/client": { "types": "./lsp-client.d.ts", "default": "./lsp-client.js" }
   }
 }

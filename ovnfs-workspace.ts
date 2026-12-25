@@ -449,17 +449,46 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		},
 	});
 
-	// Task-state inspection shared by finish and workspace_pr: the ovnfs baseline
-	// diff is the source of truth for task dirt; paths already committed on the
-	// task branch do not count as dirt even though git status still shows the
-	// pre-existing baseline state.
+	// Task-state inspection shared by finish and workspace_pr. A path is at-risk
+	// dirt only when ALL of these hold:
+	//   1. it appears in the ovnfs baseline diff — proving the checkout side
+	//      diverges from what the source itself had at creation (frozen baseline
+	//      copies can never be unique: the source produced them);
+	//   2. git status shows it — clean status means worktree == index == HEAD,
+	//      so the content is committed and cannot be unique either;
+	//   3. its checkout content differs from the current source content — content
+	//      identical to the source lives in the source and is not lost on removal.
+	// This keeps finish conservative exactly for agent-written uncommitted work
+	// while tolerating the user's own uncommitted baseline drift in the primary
+	// checkout (including further edits in the source mid-task).
 	async function inspectTask(w: Workspace, signal?: AbortSignal) {
 		const head = (await git(w.path, ["rev-parse", "HEAD"], signal)).trim();
 		const status = await git(w.path, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], signal);
 		const diff = JSON.parse(await run("ovnfs", ["--json", "diff", w.name], w.source, signal, ALL_TIMEOUT));
 		if (!Array.isArray(diff.changes)) throw new Error("Cannot verify ovnfs diff; checkout retained.");
 		const committed = new Set((await git(w.path, ["diff", "--name-only", "--no-renames", "-z", w.base, head, "--"], signal)).split("\0"));
-		const dirtyPaths = diff.changes.filter((change: { path: string }) => !committed.has(change.path)).map((change: { path: string }) => change.path);
+		const statusZ = await git(w.path, ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"], signal);
+		const statusPaths = new Set(
+			statusZ.split("\0").filter(Boolean).flatMap((entry: string) => {
+				const path = entry.length > 3 ? entry.slice(3) : entry;
+				return path ? [path] : [];
+			}),
+		);
+		const divergesFromSource = (path: string) => {
+			try {
+				const inCheckout = readFileSync(join(w.path, path));
+				try {
+					return !inCheckout.equals(readFileSync(join(w.source, path)));
+				} catch {
+					return true; // missing or unreadable in the source: checkout content is unique
+				}
+			} catch {
+				return true; // missing in the checkout (a deletion) or unreadable: conservative dirt
+			}
+		};
+		const dirtyPaths = diff.changes
+			.map((change: { path: string }) => change.path)
+			.filter((path: string) => !committed.has(path) && statusPaths.has(path) && divergesFromSource(path));
 		return { head, status, diff, dirtyPaths };
 	}
 
