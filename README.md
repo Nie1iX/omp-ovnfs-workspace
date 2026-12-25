@@ -66,6 +66,28 @@ session/tab rows of the sidebar, only mount its own block there.
 
 ![OMP Workspaces in the session sidebar](docs/sidebar.png)
 
+### Remote windows
+
+A plugin's **window half** (commands, key bindings, the sidebar mount) runs
+on the machine showing the Tern window; its **host half** (the panel block,
+the widget) runs where the panes do. For a window attached to a remote host
+the widget and panel come from the host, and the window half talks to the
+host half over host messages (`cx.hosts:send(nil, { op = "rows" })`), so
+the sidebar list shows the registry of the host whose panes are shown.
+
+Install the plugin on **both** machines to get the full UI remotely:
+
+```sh
+# on the machine whose panes run (the host)
+tern plugin link /path/to/omp-ovnfs-workspace/tern-plugin
+# on the machine showing the windows (your local laptop)
+tern plugin install github.com/Nie1iX/omp-ovnfs-workspace/tern-plugin
+```
+
+Without it on the window machine, the host half still shows the panel block
+and widget, but window-side actions (click on the widget, palette command,
+sidebar) are absent there.
+
 ## Requirements
 
 - Linux (process-occupancy scanning reads `/proc`)

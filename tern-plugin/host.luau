@@ -439,6 +439,57 @@ tern.chrome.widget("workspaces", {
 widget_rows = load_rows()
 widget_poll()
 
+-- The sidebar/overlay model for the window half: the window asks over
+-- host messages and renders what this host's registry holds, so a remote
+-- window sees the workspaces of the host whose panes it shows (and a local
+-- window sees its own without the window half reading disk).
+local function workspaces_model(): any
+	local rows, problem = load_rows()
+	local out: { any } = {}
+	local active, missing = 0, 0
+	for _, ws in rows do
+		local st = "paused"
+		if ws.missing then
+			st = "missing"
+			missing += 1
+		elseif ws.active then
+			st = "active"
+			active += 1
+		end
+		local parts = { ws.source }
+		if ws.pr then
+			table.insert(parts, "#" .. ws.pr)
+		end
+		table.insert(parts, age(ws.updated))
+		table.insert(out, {
+			key = ws.key,
+			task = ws.task,
+			state = st,
+			sub = table.concat(parts, " · "),
+			title = ws.path,
+			url = ws.url or "",
+			path = ws.path,
+		})
+	end
+	local heading = "Workspaces · " .. active .. "/" .. #rows .. " active"
+	if missing > 0 then
+		heading = heading .. " · " .. missing .. " missing"
+	end
+	return {
+		heading = heading,
+		rows = out,
+		empty = if #rows == 0 then (problem or "No OMP workspaces registered yet") else "",
+	}
+end
+
+tern.on("message", function(ev, _cx)
+	local data = ev.data
+	if type(data) == "table" and data.op == "rows" then
+		return workspaces_model()
+	end
+	return { error = "unknown op" }
+end)
+
 tern.block.define("panel", {
 	init = function(cx: BlockCx, _args: { string }, _saved: any): State
 		local previous = running[cx.pane]

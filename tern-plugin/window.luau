@@ -2,8 +2,12 @@
 -- The window half: the palette command and key bind that open the workspace
 -- panel, and the workspaces list mounted into the session sidebar
 -- (sidebar.panel) next to the sessions' tabs.
-
-local registry = require("./lib/registry")
+--
+-- The window half runs where the windows are, which may be a different
+-- machine than the panes: rows come from the host half over host messages
+-- (op "rows") so the list shows the registry of the host whose panes the
+-- window is showing. The plugin must be installed on both for a remote
+-- host.
 
 local KIND = "omp-workspaces.panel"
 local MOUNT_ID = "sidebar"
@@ -38,55 +42,7 @@ tern.bind("alt+shift+cmd+w", "plugin.omp-workspaces.open")
 local sidebar_rows: { [string]: any } = {}
 local sidebar_timer: any = nil
 local sidebar_mounted = false
-
-local function state_of(ws: any): string
-	if ws.missing then
-		return "missing"
-	elseif ws.active then
-		return "active"
-	end
-	return "paused"
-end
-
-local function build_model()
-	local rows, problem = registry.load_rows()
-	local out: { any } = {}
-	local by_key: { [string]: any } = {}
-	local active, missing = 0, 0
-	for _, ws in rows do
-		local st = state_of(ws)
-		if st == "missing" then
-			missing += 1
-		elseif st == "active" then
-			active += 1
-		end
-		local parts = { ws.source }
-		if ws.pr then
-			table.insert(parts, "#" .. ws.pr)
-		end
-		table.insert(parts, registry.age(ws.updated))
-		local row = {
-			key = ws.key,
-			task = ws.task,
-			state = st,
-			sub = table.concat(parts, " · "),
-			title = ws.path,
-			url = ws.url or "",
-			path = ws.path,
-		}
-		table.insert(out, row)
-		by_key[ws.key] = row
-	end
-	local heading = "Workspaces · " .. active .. "/" .. #rows .. " active"
-	if missing > 0 then
-		heading = heading .. " · " .. missing .. " missing"
-	end
-	return {
-		heading = heading,
-		rows = out,
-		empty = if #rows == 0 then (problem or "No OMP workspaces registered yet") else "",
-	}, by_key
-end
+local warned = false
 
 local function on_sidebar_event(ev: any, cx: WindowCx)
 	if ev.ev ~= "click" then
@@ -108,18 +64,21 @@ local function on_sidebar_event(ev: any, cx: WindowCx)
 	end
 end
 
-local function refresh_sidebar()
-	local model, by_key = build_model()
+local function apply_model(model: any)
+	local out = model.rows or {}
+	local by_key: { [string]: any } = {}
+	for _, row in out do
+		by_key[row.key] = row
+	end
 	sidebar_rows = by_key
 	if sidebar_mounted then
-		local ok, err = pcall(tern.ui.update, MOUNT_ID, model)
+		local ok = pcall(tern.ui.update, MOUNT_ID, model)
 		if not ok then
 			sidebar_mounted = false
-			tern.log.warn("workspace sidebar update failed: " .. tostring(err))
 		end
 	end
 	if not sidebar_mounted then
-		local ok, err = pcall(tern.ui.mount, MOUNT_ID, {
+		local ok = pcall(tern.ui.mount, MOUNT_ID, {
 			ui = "sidebar",
 			slot = "sidebar.panel",
 			model = model,
@@ -128,26 +87,43 @@ local function refresh_sidebar()
 				sidebar_mounted = false
 			end,
 		})
-		if ok then
-			sidebar_mounted = true
-		else
-			tern.log.warn("workspace sidebar mount failed: " .. tostring(err))
-		end
+		sidebar_mounted = ok
 	end
 end
 
-refresh_sidebar()
+local function refresh_sidebar(cx: WindowCx?)
+	if not cx or not cx.hosts then
+		return
+	end
+	cx.hosts:send(nil, { op = "rows" }, { timeout_ms = 5000 }):next(function(answer, err)
+		if err then
+			if not warned then
+				warned = true
+				tern.log.warn("workspace sidebar: host rows failed: " .. tostring(err))
+			end
+			return
+		end
+		if type(answer) == "table" and type(answer.rows) == "table" then
+			apply_model(answer)
+		end
+	end)
+end
 
 local function sidebar_poll()
 	if sidebar_timer then
 		sidebar_timer:cancel()
 		sidebar_timer = nil
 	end
-	sidebar_timer = tern.timer(SIDEBAR_POLL_MS, function()
+	sidebar_timer = tern.timer(SIDEBAR_POLL_MS, function(cx: WindowCx?)
 		sidebar_timer = nil
-		refresh_sidebar()
+		refresh_sidebar(cx)
 		sidebar_poll()
 	end)
 end
 
-sidebar_poll()
+apply_model({ heading = "Workspaces", rows = {}, empty = "Loading workspaces…" })
+
+tern.on("window_start", function(cx: WindowCx)
+	refresh_sidebar(cx)
+	sidebar_poll()
+end)
