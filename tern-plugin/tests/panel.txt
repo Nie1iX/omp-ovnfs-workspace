@@ -3,4 +3,6 @@ palette "New OMP Workspaces"
 key Enter
 wait 600
 plugins expect "copy path"
+plugins expect "dogfood"
+plugins expect "#778"
 shot panel

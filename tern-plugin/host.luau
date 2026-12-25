@@ -38,6 +38,13 @@ type State = {
 	problem: string?,
 	fetched: number?,
 	timer: TimerHandle?,
+	-- Workspace key -> PR state ("OPEN"/"MERGED"/"CLOSED") and live process
+	-- count, filled asynchronously: gh calls and /proc scans run off-thread.
+	prstates: { [string]: string },
+	procs: { [string]: number },
+	prscanned: number,
+	procscanning: boolean,
+	prscanning: boolean,
 }
 
 -- A pane ID survives Restart; the state object identifies this block run.
@@ -173,6 +180,114 @@ local function load_rows(): ({ Ws }?, string?)
 	return rows, nil
 end
 
+-- gh is called once per pull request, off-thread; results land keyed by
+-- workspace so a row disappearing mid-scan is harmless. PR states change
+-- slowly, so scans run at most once a minute unless forced (key r).
+local PR_SCAN_S = 60
+
+local function scan_prs(state: State, force: boolean)
+	if state.prscanning then
+		return
+	end
+	local now = os.time()
+	if not force and now - state.prscanned < PR_SCAN_S then
+		return
+	end
+	local jobs: { { key: string, url: string } } = {}
+	for _, ws in state.rows or {} do
+		if ws.url then
+			table.insert(jobs, { key = ws.key, url = ws.url })
+		end
+	end
+	if #jobs == 0 then
+		return
+	end
+
+	state.prscanning = true
+	state.prscanned = now
+	local pending = #jobs
+	local succeeded = 0
+	for _, job in jobs do
+		local ok = pcall(tern.process.run, { "gh", "pr", "view", job.url, "--json", "state" }, { timeout_ms = 10000 }, function(result)
+			pending -= 1
+			if pending == 0 then
+				state.prscanning = false
+				-- A fully failed scan (offline, gh missing, cold start) retries
+				-- in 15 seconds instead of the full cadence.
+				if succeeded == 0 then
+					state.prscanned = now - PR_SCAN_S + 15
+				end
+			end
+			if not alive(state) then
+				return
+			end
+			if result.status == 0 then
+				local okj, data = pcall(tern.json.decode, result.stdout)
+				if okj and type(data) == "table" and type(data.state) == "string" then
+					state.prstates[job.key] = data.state
+					succeeded += 1
+				end
+			end
+			state.cx:render()
+		end)
+		if not ok then
+			pending -= 1
+			if pending == 0 then
+				state.prscanning = false
+			end
+		end
+	end
+end
+
+-- Live process count per checkout: readlink of every /proc/*/cwd, matched
+-- by path prefix. One small process per scan; other users' processes fail
+-- readlink silently and simply do not count.
+local function scan_procs(state: State)
+	if state.procscanning then
+		return
+	end
+	state.procscanning = true
+	local paths: { { key: string, path: string } } = {}
+	for _, ws in state.rows or {} do
+		if not ws.missing and #ws.path > 1 then
+			table.insert(paths, { key = ws.key, path = ws.path })
+		end
+	end
+	if #paths == 0 then
+		state.procscanning = false
+		return
+	end
+	-- One ls process, no per-entry spawns: a readlink loop spawns ~500
+	-- processes and its completion never arrived in the daemon, and uutils
+	-- readlink aborts at the first failing argument (most /proc cwds of
+	-- other users do fail), so neither multi-arg readlink nor the loop work.
+	-- Unreadable entries lack the arrow and are skipped by the parse.
+	local ok = pcall(tern.process.run, { "sh", "-c", "ls -l /proc/[0-9]*/cwd 2>/dev/null" }, { timeout_ms = 5000 }, function(result)
+		state.procscanning = false
+		-- No status check: ls exits nonzero when any entry is unreadable,
+		-- which is most entries of other users on perfectly good output.
+		if not alive(state) then
+			return
+		end
+		local counts: { [string]: number } = {}
+		for line in string.gmatch(result.stdout, "[^\n]+") do
+			local target = string.match(line, "/cwd %-> (.+)$")
+			if target then
+				for _, item in paths do
+					if target == item.path or string.sub(target, 1, #item.path + 1) == item.path .. "/" then
+						counts[item.key] = (counts[item.key] or 0) + 1
+					end
+				end
+			end
+		end
+		state.procs = counts
+		state.cx:render()
+	end)
+	if not ok then
+		state.procscanning = false
+	end
+end
+
 local function refresh(state: State)
 	if not alive(state) then
 		return
@@ -194,6 +309,8 @@ local function refresh(state: State)
 		state.problem = problem or "cannot read the registry"
 	end
 	state.cx:render()
+	scan_procs(state)
+	scan_prs(state, false)
 end
 
 -- One pending timer per live run, canceled explicitly when it is replaced.
@@ -244,7 +361,20 @@ local function list_view(state: State): Node
 		table.insert(label, ui.span(ws.source, "muted"))
 		local value: { Span | string } = {}
 		if ws.pr then
-			table.insert(value, ui.span("#" .. ws.pr .. "  ", "accent"))
+			local prstate = state.prstates[ws.key]
+			if prstate == "MERGED" then
+				table.insert(value, ui.span("#" .. ws.pr .. " merged  ", "success"))
+			elseif prstate == "OPEN" then
+				table.insert(value, ui.span("#" .. ws.pr .. " open  ", "accent"))
+			elseif prstate == "CLOSED" then
+				table.insert(value, ui.span("#" .. ws.pr .. " closed  ", "muted"))
+			else
+				table.insert(value, ui.span("#" .. ws.pr .. "  ", "accent"))
+			end
+		end
+		local nproc = state.procs[ws.key]
+		if nproc and nproc > 0 then
+			table.insert(value, ui.span(nproc .. " proc  ", "warning num"))
 		end
 		table.insert(value, ui.span(age(ws.updated), "muted num"))
 		table.insert(items, {
@@ -335,6 +465,11 @@ tern.block.define("panel", {
 			problem = nil,
 			fetched = nil,
 			timer = nil,
+			prstates = {},
+			procs = {},
+			prscanned = 0,
+			procscanning = false,
+			prscanning = false,
 		}
 		running[cx.pane] = state
 		refresh(state)
@@ -388,6 +523,7 @@ tern.block.define("panel", {
 			copy_path(state, cx)
 		elseif k == "r" then
 			refresh(state)
+			scan_prs(state, true)
 		else
 			return false
 		end
