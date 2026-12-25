@@ -1,0 +1,6 @@
+ready
+palette "New OMP Workspaces"
+key Enter
+wait 600
+plugins expect "copy path"
+shot panel

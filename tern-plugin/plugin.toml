@@ -1,0 +1,12 @@
+schema = 1
+id = "omp-workspaces"
+name = "OMP Workspaces"
+version = "0.1.0"
+description = "ovnfs workspaces of OMP agent sessions, from the shared registry."
+icon = "box"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "panel"
+title = "OMP Workspaces"

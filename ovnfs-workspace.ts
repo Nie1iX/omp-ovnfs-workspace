@@ -165,6 +165,18 @@ async function checkoutUsers(root: string): Promise<string[]> {
 
 export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	const { Type } = omp.typebox;
+	// Native scoped execution (post-19.8.14 host): tools and the approval gate
+	// execute against the checkout themselves, so the interception below shrinks
+	// to protection only. On 19.8.14 the method is absent and the extension
+	// keeps doing the scoping by rewriting inputs, exactly as before.
+	type ScopingCtx = ExtensionContext & { setExecutionRoot?: (root: string | null) => Promise<string | null> };
+	const scoping = (ctx: ExtensionContext): boolean => typeof (ctx as ScopingCtx).setExecutionRoot === "function";
+	async function scopeTo(ctx: ExtensionContext, root: string | null): Promise<void> {
+		await (ctx as ScopingCtx).setExecutionRoot!(root);
+	}
+	const scoped = (ctx: ExtensionContext): boolean => scoping(ctx) && ctx.sessionManager.getExecutionRoot() !== null;
+	// The session anchor regardless of scoping: ctx.cwd becomes the execution cwd while scoped.
+	const anchorOf = (ctx: ExtensionContext): string => ctx.sessionManager.getCwd();
 	const policyFile = `${homedir()}/.omp/agent/ovnfs-workspace.json`;
 	// Cross-session workspace registry: one small versioned JSON per workspace,
 	// atomic tmp+rename. This is the visibility/truth source for /workspace-list
@@ -312,6 +324,26 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			break;
 		}
 		status(ctx);
+		if (!scoping(ctx)) return;
+		// Reconcile the journal-restored execution root with the restored workspace
+		// state. The host already re-applied the header value when the directory is
+		// enterable; re-setting it here is a no-op then, and the mismatch cases are
+		// exactly the two that need repair: a workspace entered before the host
+		// feature existed (root never set), and a cleared workspace whose root
+		// outlived it (cannot happen through this extension, but cheap to heal).
+		void (async () => {
+			try {
+				if (workspace?.active && ctx.sessionManager.getExecutionRoot() === null) {
+					await scopeTo(ctx, await activeDir(ctx));
+				} else if (!workspace?.active && ctx.sessionManager.getExecutionRoot() !== null) {
+					await scopeTo(ctx, null);
+				}
+			} catch (error) {
+				// A dropped root (checkout removed while away) degrades to the
+				// pre-feature behavior: interception keeps protecting both sides.
+				ctx.ui.notify(`Workspace scope not restored: ${message(error)}. Tools run unscoped but intercepted.`, "warning");
+			}
+		})();
 	}
 	omp.on("session_start", restore);
 	omp.on("session_switch", restore);
@@ -326,7 +358,8 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 
 	function current(ctx: ExtensionContext) {
 		if (!workspace || workspace.owner !== ctx.sessionManager.getSessionId()) throw new Error("This session has no owned workspace.");
-		if (ctx.cwd !== workspace.origin) throw new Error(`Return to the workspace's original OMP directory first: ${workspace.origin}`);
+		// Anchor, not ctx.cwd: while natively scoped ctx.cwd IS the checkout.
+		if (anchorOf(ctx) !== workspace.origin) throw new Error(`Return to the workspace's original OMP directory first: ${workspace.origin}`);
 		return workspace;
 	}
 
@@ -394,10 +427,11 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 				}
 				if ((await git(w.path, ["branch", "--show-current"], signal)).trim() !== w.branch) throw new Error(`Expected ${w.branch} at ${w.path}; scope unchanged.`);
 				if (!w.active) save(ctx, { ...w, active: true });
+				if (scoping(ctx)) await scopeTo(ctx, await activeDir(ctx));
 				return entered(workspace!);
 			}
 			if (!args.task || !TASK.test(args.task)) throw new Error("Provide a lowercase task slug (letters, digits, hyphens; up to 48 characters).");
-			const { root: source, protected: primary } = await originFor(ctx.cwd);
+			const { root: source, protected: primary } = await originFor(anchorOf(ctx));
 			if (!source || !primary) throw new Error("Start from the primary Git checkout; do not nest task checkouts.");
 			const sourceBranch = (await git(source, ["branch", "--show-current"], signal)).trim();
 			const sourceTip = (await git(source, ["rev-parse", "HEAD"], signal)).trim();
@@ -435,10 +469,11 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			const path = await realpath(allocated.trim());
 			const record = (await inventory(source)).find(row => row.name === name && row.path === path && row.source === source && row.created);
 			if (!record) throw new Error(`ovnfs created ${path}, but its identity could not be verified. Checkout retained.`);
-			const w = { ...record, owner: ctx.sessionManager.getSessionId(), origin: ctx.cwd, branch, base, sourceBranch, sourceTip, active: false };
+			const w = { ...record, owner: ctx.sessionManager.getSessionId(), origin: anchorOf(ctx), branch, base, sourceBranch, sourceTip, active: false };
 			save(ctx, w);
 			await git(path, ["switch", "-c", branch, base]);
 			save(ctx, { ...w, active: true });
+			if (scoping(ctx)) await scopeTo(ctx, await activeDir(ctx));
 			return entered(workspace!);
 		},
 	});
@@ -449,6 +484,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		async execute(_id, _args, _signal, _update, ctx) {
 			single(ctx);
 			const w = current(ctx);
+			if (scoping(ctx)) await scopeTo(ctx, null);
 			save(ctx, { ...w, active: false });
 			return text(`Workspace paused, kept at ${w.path}. Source file edits still require /workspace-main.`);
 		},
@@ -514,6 +550,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 				const evidence = tip.code === 0
 					? `branch ${w.branch} is preserved in the source at ${tip.stdout.trim()}`
 					: `the source has no branch ${w.branch}; uncommitted or unpublished work went with the checkout`;
+				if (scoping(ctx)) await scopeTo(ctx, null);
 				save(ctx, undefined);
 				return `Checkout ${w.path} was already removed outside the extension. ${evidence}. Workspace state cleared; tools now use ${w.origin}.`;
 			}
@@ -579,6 +616,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		signal?.throwIfAborted();
 		await run("ovnfs", ["rm", w.name], w.source, undefined, ALL_TIMEOUT);
 		if ((await inventory(w.source)).some(row => same(w, row))) throw new Error(`ovnfs still lists ${w.path}; checkout retained.`);
+		if (scoping(ctx)) await scopeTo(ctx, null);
 		save(ctx, undefined);
 		return `Workspace removed: ${w.path} (${preserved}). Tools now use ${w.origin}.`;
 	}
@@ -805,8 +843,14 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		if (Object.hasOwn(DIRECT, toolName) && event.parentToolCallId) return block("Call workspace tools directly, not through bash or eval.");
 		if (ctx.agent.kind !== "main") return;
 		const active = Boolean(workspace?.active);
-		if (active && toolName === "lsp") return block("Use workspace_lsp while the workspace is active; native lsp would use the source checkout.");
-		if (active && Object.hasOwn(UNSCOPED, toolName)) {
+		// Native scoped execution carries every tool into the checkout itself:
+		// relative inputs, the bash start directory, eval kernels, subagent
+		// spawns, and the LSP root all follow the execution root, so the
+		// rewrites and capability blocks below are only needed on hosts without
+		// it (19.8.14) or when the scope was lost.
+		const native = active && scoped(ctx);
+		if (active && toolName === "lsp" && !native) return block("Use workspace_lsp while the workspace is active; native lsp would use the source checkout.");
+		if (active && !native && Object.hasOwn(UNSCOPED, toolName)) {
 			const policy = await readUnscopedPolicy();
 			const allowed = policy === "open" || (policy === "read-open" && Object.hasOwn(READ_OPENABLE, toolName));
 			if (!allowed) {
@@ -818,15 +862,17 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		if (!mutates && !(active && ["read", "grep", "glob", "bash", "ast_grep", "find"].includes(toolName))) return;
 		try {
 			const input: Args = event.input as Args;
-			const cwd = active ? await activeDir(ctx) : ctx.cwd;
+			const cwd = active ? await activeDir(ctx) : anchorOf(ctx);
 			if (!mutates) {
+				// Scoped read/search/bash inputs resolve in the checkout natively.
+				if (native) return;
 				if (toolName === "bash") return { input: { ...input, command: `cd -- ${quote(cwd)} || exit 1\n${input.command}` } };
 				const path = typeof input.path === "string" && input.path.trim() ? input.path : ".";
 				// find takes one file or directory (no semicolon list); the search tools take a path list.
 				return { input: { ...input, path: toolName === "find" ? anchored(path, cwd) : anchorPathList(path, cwd) } };
 			}
 
-			const primary = active ? undefined : await originFor(ctx.cwd);
+			const primary = active ? undefined : await originFor(anchorOf(ctx));
 			const primaryRoot = active ? current(ctx).source : primary?.root;
 			if (!active && !primary?.protected) return;
 			let touchedPrimary = false;
@@ -879,7 +925,10 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			if (touchedPrimary && active) return block(`Primary checkout protected while the workspace is active: ${primaryRoot}. Write inside ${current(ctx).path}, or pause the workspace first.`);
 			if (touchedPrimary && mainWrites === "off") return block(`Primary checkout protected: ${primaryRoot}. Call workspace_start before editing, or ask the user to run /workspace-main once|on.`);
 			if (touchedPrimary && mainWrites === "once") mainWrites = "off";
-			return active ? { input: revised } : undefined;
+			// Natively scoped inputs stay as the model wrote them: the host resolves
+			// and approval-checks them against the execution root. Only the rewrite
+			// fallback (19.8.14, or a lost scope) substitites absolute paths.
+			return active && !native ? { input: revised } : undefined;
 		} catch (error) {
 			return block(message(error));
 		}
