@@ -5,9 +5,19 @@ printf 'gh %s\n' "$*" >> "${FAKE_GH_LOG:?}"
 state="${FAKE_GH_STATE:?}"
 mkdir -p "$state"
 if [[ "${1:-}" == "pr" && "${2:-}" == "view" ]]; then
-  branch="${3:-}"
+  target="${3:-}"
+  if [[ "$target" == *"/pull/"* ]]; then
+    num="${target##*/pull/}"
+    state_text="OPEN"
+    [[ -f "$state/pr-$num.state" ]] && state_text=$(cat "$state/pr-$num.state")
+    printf '{"number":%s,"url":"%s","state":"%s"}\n' "$num" "$target" "$state_text"
+    exit 0
+  fi
+  branch="$target"
   if [[ -f "$state/${branch//\//%}.pr" ]]; then
-    printf '{"number":42,"url":"https://github.com/fixture/repo/pull/42","state":"OPEN"}\n'
+    state_text="OPEN"
+    [[ -f "$state/pr-42.state" ]] && state_text=$(cat "$state/pr-42.state")
+    printf '{"number":42,"url":"https://github.com/fixture/repo/pull/42","state":"%s"}\n' "$state_text"
     exit 0
   fi
   echo "no pull requests found for branch $branch" >&2

@@ -19,10 +19,12 @@ for f in "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-alpha*.json \
          "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-delta*.json \
          "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-echo*.json \
          "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-foxtrot*.json \
-         "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-golf*.json; do
+         "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-golf*.json \
+         "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-hotel*.json \
+         "$HOME"/.omp/agent/ovnfs-workspaces/omp-ws-orphan*.json; do
   rm -f "$f"
 done
-for name in $(ovnfs ls 2>/dev/null | awk '/^omp-ws-(alpha|beta|gamma|delta|echo|foxtrot|golf)/{print $1}'); do
+for name in $(ovnfs ls 2>/dev/null | awk '/^omp-ws-(alpha|beta|gamma|delta|echo|foxtrot|golf|hotel|orphan)/{print $1}'); do
   ovnfs rm "$name" >/dev/null 2>&1 || echo "warn: leftover checkout $name could not be removed" >&2
 done
 

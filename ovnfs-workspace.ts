@@ -12,7 +12,7 @@ import { shutdownStaleClients } from "@oh-my-pi/pi-coding-agent/lsp/client";
 const ENTRY = "ovnfs-workspace/v1";
 const CONFIG_TIMEOUT = 15_000;
 const ALL_TIMEOUT = 120_000;
-const DIRECT: Readonly<Record<string, true>> = { workspace_start: true, workspace_exit: true, workspace_finish: true, workspace_commit: true, workspace_pr: true, workspace_list: true };
+const DIRECT: Readonly<Record<string, true>> = { workspace_start: true, workspace_exit: true, workspace_finish: true, workspace_commit: true, workspace_pr: true, workspace_list: true, workspace_sweep: true };
 const UNSCOPED: Readonly<Record<string, true>> = { ast_edit: true, ast_grep: true, debug: true, eval: true, find: true, task: true };
 const READ_OPENABLE: Readonly<Record<string, true>> = { ast_grep: true, find: true };
 const URI = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -674,6 +674,83 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		},
 	});
 
+	// Evidence-based cleanup evaluation, after Orca's sweep: a workspace is a
+	// removal candidate only when removal provably loses nothing — no live
+	// processes, no uncommitted dirt, and either no task commits or every commit
+	// already pushed to origin — AND its owner session is idle (stale heartbeat),
+	// so removal does not pull the workspace from under active work. Everything
+	// else is keep, with the evidence listed. Unknown never means removable, and
+	// sweep never removes anything itself.
+	const SWEEP_STALE_MS = 15 * 60 * 1000;
+
+	async function sweepWorkspaces(ctx: ExtensionContext, signal?: AbortSignal): Promise<string> {
+		const rows = await readRegistry();
+		if (!rows.length) return "Workspace registry is empty; nothing to sweep.";
+		const me = ctx.sessionManager.getSessionId();
+		const bySource = new Map<string, RegistryRow[]>();
+		for (const row of rows) {
+			const group = bySource.get(row.source) ?? [];
+			group.push(row);
+			bySource.set(row.source, group);
+		}
+		const inventories = new Map<string, Checkout[]>();
+		for (const source of bySource.keys()) inventories.set(source, await inventory(source, signal).catch(() => []));
+		const users = await scanCheckoutUsers(rows.map(row => row.path)).catch(() => new Map<string, string[]>());
+		const lines: string[] = [];
+		for (const row of rows.sort((a, b) => a.name < b.name ? -1 : 1)) {
+			const exists = (inventories.get(row.source) ?? []).some(item => same(row, item));
+			// PR state is context for the recommendation, not a safety gate:
+			// everything-pushed already means removal loses nothing.
+			let prState = "";
+			if (row.pr) {
+				const view = await omp.exec("gh", ["pr", "view", row.pr.url, "--json", "state"], { timeout: CONFIG_TIMEOUT, signal });
+				if (view.code === 0) {
+					try {
+						prState = String(JSON.parse(view.stdout).state ?? "").toUpperCase();
+					} catch { prState = "unknown"; }
+				} else prState = "unknown";
+			}
+			if (!exists) {
+				const evidence = [
+					"checkout missing",
+					row.pr ? `PR #${row.pr.number} ${prState || "unknown"}` : "no PR recorded",
+				];
+				lines.push(`• ${row.name} — ORPHANED registry entry — ${evidence.join(" — ")}
+  investigate before clearing: the owner session may still hold the workspace state`);
+				continue;
+			}
+			const blockers: string[] = [];
+			const evidence: string[] = [];
+			const processes = users.get(row.path) ?? [];
+			if (processes.length) blockers.push(`${processes.length} live process${processes.length === 1 ? "" : "es"}`);
+			const heartbeatMs = "updatedAt" in row ? Date.now() - new Date(row.updatedAt).getTime() : 0;
+			if (heartbeatMs < SWEEP_STALE_MS) blockers.push(`owner session active (heartbeat ${Math.max(1, Math.round(heartbeatMs / 60000))}m ago)`);
+			try {
+				const { head, dirtyPaths } = await inspectTask(row, signal);
+				if (dirtyPaths.length) blockers.push(`uncommitted changes: ${dirtyPaths.slice(0, 3).join(", ")}${dirtyPaths.length > 3 ? "…" : ""}`);
+				if (head === row.base) {
+					evidence.push("no task commits");
+				} else {
+					const remote = await omp.exec("git", ["ls-remote", "origin", `refs/heads/${row.branch}`], { cwd: row.path, timeout: CONFIG_TIMEOUT, signal });
+					const remoteTip = remote.code === 0 && remote.stdout.trim() ? remote.stdout.trim().split(/\s+/)[0] : "";
+					if (remoteTip === head) evidence.push("all commits pushed to origin");
+					else blockers.push(remoteTip ? "unpushed commits" : "branch not on origin");
+				}
+			} catch (error) {
+				blockers.push(`inspection failed: ${message(error)}`);
+			}
+			if (row.pr) {
+				if (prState === "OPEN") blockers.push(`PR #${row.pr.number} open`);
+				else if (prState === "MERGED") evidence.push(`PR #${row.pr.number} merged`);
+				else evidence.push(`PR #${row.pr.number} ${prState.toLowerCase() || "state unknown"}`);
+			}
+			const verdict = blockers.length === 0 && evidence.length > 0 ? "REMOVE CANDIDATE" : "keep";
+			const why = blockers.length ? `blockers: ${blockers.join("; ")}` : `evidence: ${evidence.join("; ")}`;
+			lines.push(`• ${row.name} — ${verdict} — ${why}${row.owner === me ? " (this session)" : ""}`);
+		}
+		return `Workspace sweep (${rows.length}) — evaluation only, nothing was removed:\n${lines.join("\n")}\nRemoval stays manual: finish in the owner session, or verify and ovnfs rm yourself. Stale heartbeat is never deletion evidence on its own.`;
+	}
+
 	async function listWorkspaces(ctx: ExtensionContext, detail: boolean, signal?: AbortSignal): Promise<string> {
 		const rows = await readRegistry();
 		if (!rows.length) return "Workspace registry is empty.";
@@ -720,6 +797,22 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		parameters: Type.Object({ detail: Type.Optional(Type.Boolean({ description: "Also compute the ovnfs diff state per workspace (slower)." })) }), approval: "read", loadMode: "essential",
 		async execute(_id, args, signal, _update, ctx) {
 			return text(await listWorkspaces(ctx, args.detail === true, signal));
+		},
+	});
+
+		omp.registerTool({
+		name: "workspace_sweep", label: "Sweep workspaces", description: "Evidence-based cleanup evaluation across all registered workspaces: which are provably safe to remove (no processes, no uncommitted dirt, everything pushed, owner idle) and why the rest are kept. Removes nothing. Call when the user asks what can be cleaned up.",
+		parameters: Type.Object({}), approval: "read", loadMode: "essential",
+		async execute(_id, _args, signal, _update, ctx) {
+			single(ctx);
+			return text(await sweepWorkspaces(ctx, signal));
+		},
+	});
+
+	omp.registerCommand("workspace-sweep", {
+		description: "Evaluate every registered workspace for provably safe removal (nothing is removed)",
+		handler: async (_args, ctx) => {
+			ctx.ui.notify(await sweepWorkspaces(ctx), "info");
 		},
 	});
 

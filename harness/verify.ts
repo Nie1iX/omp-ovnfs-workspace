@@ -77,6 +77,8 @@ function makeCtx(cwd: string) {
 			getArtifactsDir: () => null,
 			getSessionFile: () => null,
 			getEntries: () => journal,
+			getCwd: () => cwd,
+			getExecutionRoot: () => null,
 		},
 		ui: { setStatus: () => {}, notify: () => {}, confirm: async () => true },
 		waitForIdle: async () => {},
@@ -245,6 +247,41 @@ const finishG = await call("workspace_finish", { action: "keep-branch" }, ctx);
 check("G finish reconciles", finishG.includes("already removed outside the extension") && finishG.includes("Workspace state cleared"), finishG);
 const readAfter = await hook({ toolName: "read", input: { path: "src/main.ts" } }, ctx);
 check("G file tools unblocked after reconcile", readAfter === undefined, JSON.stringify(readAfter));
+
+// ---------- Scenario H: sweep evidence evaluation ----------
+console.log("== scenario H: workspace_sweep ==");
+const startH = await call("workspace_start", { task: "hotel" }, ctx);
+const checkoutH = startH.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
+const wsH = checkoutH.split("/").pop() ?? "";
+check("H started", checkoutH.includes("omp-ws-hotel"), startH);
+writeFileSync(join(checkoutH, "sweep-feature.ts"), "export const sweep = 1;\n");
+await must("git", ["add", "sweep-feature.ts"], checkoutH);
+await must("git", ["commit", "-qm", "sweep feature"], checkoutH);
+await call("workspace_pr", { title: "Sweep test" }, ctx);
+const sweep1 = await call("workspace_sweep", {}, ctx);
+check("H sweep lists workspace", sweep1.includes(wsH), sweep1);
+check("H fresh owner is keep", sweep1.includes("keep") && sweep1.includes("owner session active"), sweep1);
+// Age the heartbeat and merge the PR: removal must become provably safe.
+const rowPathH = join(registryDir, wsH + ".json");
+const rowH = JSON.parse(readFileSync(rowPathH, "utf8"));
+rowH.updatedAt = new Date(Date.now() - 2 * 3600_000).toISOString();
+writeFileSync(rowPathH, JSON.stringify(rowH, null, 2));
+writeFileSync(join(process.env.FAKE_GH_STATE!, "pr-42.state"), "MERGED");
+const sweep2 = await call("workspace_sweep", {}, ctx);
+check("H merged+pushed+idle is remove candidate", sweep2.includes("REMOVE CANDIDATE") && sweep2.includes("all commits pushed") && sweep2.includes("merged"), sweep2);
+// Orphaned registry entry: checkout path never existed.
+writeFileSync(join(registryDir, "omp-ws-orphan-zed.json"), JSON.stringify({
+  version: 1, name: "omp-ws-orphan-zed", path: "/tmp/definitely-missing-omp-ws-orphan",
+  source: "/tmp/definitely-missing-src", base: "0".repeat(40), git: true, dirty: false,
+  created: new Date().toISOString(), touched: new Date().toISOString(), owner: "other-session",
+  origin: "/tmp/definitely-missing-src", branch: "ws/orphan-zed", sourceBranch: "main",
+  sourceTip: "0".repeat(40), active: true, updatedAt: new Date().toISOString(),
+}));
+const sweep3 = await call("workspace_sweep", {}, ctx);
+check("H orphan reported", sweep3.includes("ORPHANED") && sweep3.includes("checkout missing"), sweep3);
+await call("workspace_finish", { action: "keep-branch" }, ctx);
+// finish writes/removes registry rows; drop the fabricated orphan file too
+try { require("node:fs").unlinkSync(join(registryDir, "omp-ws-orphan-zed.json")); } catch {}
 
 // ---------- Scenario D: misuse guards ----------
 console.log("== scenario D: misuse guards ==");
