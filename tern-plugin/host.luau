@@ -1,12 +1,18 @@
 --!strict
--- The `panel` block: ovnfs workspaces of every OMP agent session on this
--- machine, read from the shared registry at ~/.omp/agent/ovnfs-workspaces
--- and refreshed every few seconds.
+-- The `panel` block and the widget bar widget: ovnfs workspaces of every
+-- OMP agent session on this machine, read from the shared registry at
+-- ~/.omp/agent/ovnfs-workspaces and refreshed every few seconds.
 --
--- Keys: ↑/↓ (or k/j) move, Home/End jump, Enter (or o) opens the pull
--- request, y copies the checkout path, r refreshes.
+-- Panel keys: ↑/↓ (or k/j) move, Home/End jump, Enter (or o) opens the
+-- pull request, y copies the checkout path, r refreshes.
 
 local ui = tern.ui
+local registry = require("./lib/registry")
+
+-- Aliases keep the call sites unchanged; the implementations live in
+-- lib/registry.luau.
+local age = registry.age
+local load_rows = registry.load_rows
 
 local POLL_MS = 3000
 
@@ -14,9 +20,7 @@ local POLL_MS = 3000
 -- one <name>.json per workspace, heartbeat-updated on every agent turn.
 -- A stale heartbeat means the owner session is idle or gone — it is never
 -- evidence that deleting the checkout is safe.
-local function registry_dir(): string
-	return (tern.getenv("HOME") or "") .. "/.omp/agent/ovnfs-workspaces"
-end
+
 
 type Ws = {
 	key: string,
@@ -64,52 +68,6 @@ local function retire(state: State)
 	state.fetched = nil
 end
 
--- Seconds since the epoch of an ISO 8601 UTC time (`2026-12-25T08:15:28.966Z`),
--- by the days-from-civil algorithm: `os.time` with a table reads local time.
-local function epoch(iso: string): number?
-	local y, m, d, hh, mm, ss = string.match(iso, "^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
-	if not (y and m and d and hh and mm and ss) then
-		return nil
-	end
-	local year, month, day = tonumber(y) :: number, tonumber(m) :: number, tonumber(d) :: number
-	if month <= 2 then
-		year -= 1
-	end
-	local era = year // 400
-	local yoe = year - era * 400
-	local doy = (153 * (if month > 2 then month - 3 else month + 9) + 2) // 5 + day - 1
-	local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
-	local days = era * 146097 + doe - 719468
-	return days * 86400 + (tonumber(hh) :: number) * 3600 + (tonumber(mm) :: number) * 60 + (tonumber(ss) :: number)
-end
-
--- How long ago `t` was, compactly: `12m`, `5h`, `3d`.
-local function age(t: number): string
-	local s = math.max(0, os.time() - t)
-	if s < 3600 then
-		return math.max(1, s // 60) .. "m"
-	elseif s < 86400 then
-		return s // 3600 .. "h"
-	end
-	return s // 86400 .. "d"
-end
-
--- The task slug: strip the omp-ws- prefix and the random suffix.
-local function task_of(name: string): string
-	local slug = string.gsub(name, "^omp%-ws%-", "")
-	slug = string.gsub(slug, "%-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$", "")
-	return if slug == "" then name else slug
-end
-
--- The random suffix tail, for telling same-task workspaces apart.
-local function tail_of(name: string): string
-	return string.match(name, "(%x%x%x%x)$") or ""
-end
-
-local function basename(path: string): string
-	return string.gsub(path, "/+$", ""):match("[^/]+$") or path
-end
-
 -- Check this run first, not just its pane: Restart reuses the pane ID.
 -- Blocks have no close hook, so callbacks also retire a disappeared pane.
 local function alive(state: State): boolean
@@ -123,61 +81,6 @@ local function alive(state: State): boolean
 	end
 	retire(state)
 	return false
-end
-
--- Reads every registry row. Local reads of small files: cheap enough to stay
--- synchronous inside the 2-second host budget.
-local function load_rows(): ({ Ws }?, string?)
-	local dir = registry_dir()
-	if not tern.fs.exists(dir) then
-		return {}, nil
-	end
-	local ok, entries = pcall(tern.fs.list, dir)
-	if not ok or type(entries) ~= "table" then
-		return nil, "cannot list " .. dir
-	end
-	local rows: { Ws } = {}
-	for _, entry in entries do
-		if string.sub(entry, -5) == ".json" then
-			local ok2, text = pcall(tern.fs.read, dir .. "/" .. entry, 64 * 1024)
-			if ok2 and type(text) == "string" then
-				local ok3, data = pcall(tern.json.decode, text)
-				if ok3 and type(data) == "table" and type(data.name) == "string" then
-					local pr = if type(data.pr) == "table" then data.pr else nil
-					table.insert(rows, {
-						key = data.name,
-						task = task_of(data.name),
-						branch = tostring(data.branch or ""),
-						source = basename(tostring(data.source or "")),
-						path = tostring(data.path or ""),
-						url = if pr and type(pr.url) == "string" then pr.url else nil,
-						pr = if pr then tonumber(pr.number) else nil,
-						active = data.active == true,
-						missing = not tern.fs.exists(tostring(data.path or "")),
-						updated = epoch(tostring(data.updatedAt or "")) or 0,
-					})
-				end
-			end
-		end
-	end
-	-- Active workspaces first, then by heartbeat recency.
-	table.sort(rows, function(a, b)
-		if a.active ~= b.active then
-			return a.active
-		end
-		return a.updated > b.updated
-	end)
-	-- Same-task rows are indistinguishable without their suffix tail.
-	local counts: { [string]: number } = {}
-	for _, ws in rows do
-		counts[ws.task] = (counts[ws.task] or 0) + 1
-	end
-	for _, ws in rows do
-		if (counts[ws.task] or 0) > 1 then
-			ws.task = ws.task .. "·" .. tail_of(ws.key)
-		end
-	end
-	return rows, nil
 end
 
 -- gh is called once per pull request, off-thread; results land keyed by
@@ -451,6 +354,90 @@ local function move(state: State, to: number)
 		state.cursor = ws.key
 	end
 end
+
+-- The widget bar widget: one compact line for every window attached to
+-- this host — active/total, warning tone when a checkout went missing — and
+-- a card listing the workspaces (PR rows are links). A click opens the
+-- panel. Polling is independent of the panel block: the widget has to live
+-- even when no panel is open. The widget renders on the host, so it reaches
+-- every window attached to it, remote ones included.
+
+local WIDGET_POLL_MS = 5000
+local widget_rows: { Ws }? = nil
+local widget_timer: TimerHandle? = nil
+
+local function widget_poll()
+	widget_timer = tern.timer(WIDGET_POLL_MS, function()
+		widget_timer = nil
+		widget_rows = load_rows()
+		tern.chrome.refresh()
+		widget_poll()
+	end)
+end
+
+tern.on("unload", function()
+	if widget_timer then
+		widget_timer:cancel()
+		widget_timer = nil
+	end
+end)
+
+tern.chrome.widget("workspaces", {
+	name = "OMP Workspaces",
+	description = "OMP agent workspaces across sessions",
+	icon = "box",
+	styles = { "text", "bar" },
+	render = function()
+		local rows = widget_rows
+		if not rows or #rows == 0 then
+			return nil
+		end
+		local active, missing = 0, 0
+		for _, ws in rows do
+			if ws.missing then
+				missing += 1
+			elseif ws.active then
+				active += 1
+			end
+		end
+		local text = active .. "/" .. #rows .. " active"
+		if missing > 0 then
+			text = text .. " · " .. missing .. " missing"
+		end
+		local card: { any } = { { heading = true, text = #rows .. " workspaces" } }
+		for i, ws in rows do
+			if i > 12 then
+				table.insert(card, { text = "+" .. (#rows - 12) .. " more — open the panel" })
+				break
+			end
+			local parts = { ws.source }
+			if ws.pr then
+				table.insert(parts, "#" .. ws.pr)
+			end
+			table.insert(parts, age(ws.updated))
+			local row: any = {
+				label = ws.task,
+				text = table.concat(parts, " · "),
+				tone = if ws.missing then "warn" elseif ws.active then "ok" else "muted",
+			}
+			if ws.url then
+				row.href = ws.url
+			end
+			table.insert(card, row)
+		end
+		return {
+			text = text,
+			tone = if missing > 0 then "warn" else "ok",
+			value = if #rows > 0 then active / #rows else 0,
+			title = "OMP workspaces",
+			command = "plugin.omp-workspaces.open",
+			card = card,
+		}
+	end,
+})
+
+widget_rows = load_rows()
+widget_poll()
 
 tern.block.define("panel", {
 	init = function(cx: BlockCx, _args: { string }, _saved: any): State

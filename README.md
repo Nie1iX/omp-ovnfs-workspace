@@ -41,6 +41,15 @@ minute), live process count per checkout, and heartbeat age. Keys: `↑↓`/`kj`
 
 ![OMP Workspaces panel](docs/panel.png)
 
+The same host half also offers an **OMP Workspaces widget** for Tern's widget
+bar (palette › **Edit widgets…**, or `widgets set omp-workspaces/workspaces`):
+a compact `active/total · missing` line with a warning tone when checkouts
+went missing, and a hover card listing the workspaces — PR rows are links.
+Clicking the widget opens the panel. It updates every 5 seconds from the
+registry and shows up in every window attached to the host.
+
+![OMP Workspaces widget card](docs/widget-card.png)
+
 ## Requirements
 
 - Linux (process-occupancy scanning reads `/proc`)
