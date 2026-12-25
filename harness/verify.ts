@@ -294,5 +294,47 @@ check("D take requires rev", /take requires a rev-based start/.test(takeWithoutR
 const badTake = await callExpectError("workspace_start", { task: "delta", base: "origin", take: ["../escape"] }, ctx);
 check("D take traversal rejected", /Unsafe take path/.test(badTake.error), badTake.error);
 
+// ---------- Scenario I: GitLab merge request flow ----------
+// A second mini-fixture whose origin path contains "gitlab" — platform
+// detection is by the remote URL, so no test hooks needed.
+console.log("== scenario I: gitlab workspace_pr ==");
+const SRC2 = join(ROOT, "gl-repo");
+mkdirSync(SRC2, { recursive: true });
+await must("git", ["init", "-q", "-b", "main"], SRC2);
+await must("git", ["config", "user.name", "Fixture"], SRC2);
+await must("git", ["config", "user.email", "fixture@example.invalid"], SRC2);
+writeFileSync(join(SRC2, "main.ts"), "export const gl = 1;\n");
+await must("git", ["add", "."], SRC2);
+await must("git", ["commit", "-qm", "initial"], SRC2);
+mkdirSync(join(ROOT, "gitlab.local"), { recursive: true });
+await must("git", ["init", "-q", "--bare", join(ROOT, "gitlab.local", "origin.git")], ROOT);
+await must("git", ["remote", "add", "origin", join(ROOT, "gitlab.local", "origin.git")], SRC2);
+await must("git", ["push", "-qu", "origin", "main"], SRC2);
+await must("git", ["remote", "set-head", "origin", "main"], SRC2);
+
+const startI = await call("workspace_start", { task: "india" }, SRC2);
+const checkoutI = startI.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
+check("I started", checkoutI.includes("omp-ws-india"), startI);
+writeFileSync(join(checkoutI, "gl-feature.ts"), "export const feature = 1;\n");
+await must("git", ["add", "gl-feature.ts"], checkoutI);
+await must("git", ["commit", "-qm", "gitlab feature"], checkoutI);
+const prI = await call("workspace_pr", { title: "Gitlab MR" }, SRC2);
+check("I mr created", prI.includes("merge_requests/42"), prI);
+check("I mr url recorded", prI.includes("gitlab.local"), prI);
+const ghLogI = readFileSync(process.env.FAKE_GH_LOG!, "utf8");
+check("I glab used not gh", /glab mr create/.test(ghLogI) && !/gh pr create.*india/s.test(ghLogI.replace(/glab[^\n]*/g, "")), ghLogI.split("\n").slice(-4).join(" | "));
+const prI2 = await call("workspace_pr", {}, SRC2);
+check("I idempotent existing", prI2.includes("Existing"), prI2);
+// sweep over gitlab PR state: opened is a blocker, merged is evidence
+writeFileSync(join(process.env.FAKE_GH_STATE!, "mr-42.state"), "merged");
+const wsI = checkoutI.split("/").pop() ?? "";
+const rowPathI = join(registryDir, wsI + ".json");
+const rowI = JSON.parse(readFileSync(rowPathI, "utf8"));
+rowI.updatedAt = new Date(Date.now() - 2 * 3600_000).toISOString();
+writeFileSync(rowPathI, JSON.stringify(rowI, null, 2));
+const sweepI = await call("workspace_sweep", {}, SRC2);
+check("I sweep gitlab merged candidate", sweepI.includes("REMOVE CANDIDATE") && sweepI.includes("merged"), sweepI);
+await call("workspace_finish", { action: "keep-branch" }, SRC2);
+
 console.log(`\n${failures === 0 ? "ALL PASS" : `${failures} FAILURES`} (fixture ${ROOT})`);
 process.exit(failures === 0 ? 0 : 1);

@@ -648,22 +648,34 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			if (head === w.base) throw new Error("No task commits to publish.");
 			if (typeof args.base === "string" && args.base.startsWith("-")) throw new Error("Invalid PR base branch.");
 			await run("git", ["push", "-u", "origin", w.branch], w.path, signal, ALL_TIMEOUT);
-			const view = await omp.exec("gh", ["pr", "view", w.branch, "--json", "number,url,state"], { cwd: w.path, signal, timeout: ALL_TIMEOUT });
+			// Platform by the origin host: gitlab anywhere in the remote means glab,
+			// everything else keeps the gh/GitHub flow. Self-hosted instances with
+			// gitlab in their hostname are covered; exotic hosts default to gh.
+			const remote = (await git(w.path, ["remote", "get-url", "origin"], signal)).trim();
+			const gitlab = /gitlab/i.test(remote);
+			const tool = gitlab ? "glab" : "gh";
+			const view = gitlab
+				? await omp.exec("glab", ["mr", "view", w.branch, "--output", "json"], { cwd: w.path, signal, timeout: ALL_TIMEOUT })
+				: await omp.exec("gh", ["pr", "view", w.branch, "--json", "number,url,state"], { cwd: w.path, signal, timeout: ALL_TIMEOUT });
 			let pr: WorkspacePr;
 			let existed = false;
 			if (view.code === 0) {
-				const parsed = JSON.parse(view.stdout) as { number?: number; url?: string };
-				if (!parsed.number || !parsed.url) throw new Error("Unexpected gh pr view reply; PR state not recorded.");
-				pr = { number: parsed.number, url: parsed.url };
+				const parsed = JSON.parse(view.stdout) as { number?: number; iid?: number; url?: string; web_url?: string };
+				const num = gitlab ? parsed.iid : parsed.number;
+				const link = gitlab ? parsed.web_url : parsed.url;
+				if (!num || !link) throw new Error(`Unexpected ${tool} view reply; PR state not recorded.`);
+				pr = { number: num, url: link };
 				existed = true;
 			} else {
 				const title = args.title?.trim() ||
 					(await git(w.path, ["log", "--reverse", "--format=%s", `${w.base}..${head}`], signal)).split("\n")[0]?.trim() ||
 					w.branch;
-				const ghArgs = ["pr", "create", "--head", w.branch, "--title", title, "--body", args.body ?? ""];
-				if (args.draft) ghArgs.push("--draft");
-				if (args.base) ghArgs.push("--base", args.base);
-				const created = await run("gh", ghArgs, w.path, signal, ALL_TIMEOUT);
+				const createArgs = gitlab
+					? ["mr", "create", "--source-branch", w.branch, "--title", title, "--description", args.body ?? "", "--yes", "--push=false"]
+					: ["pr", "create", "--head", w.branch, "--title", title, "--body", args.body ?? ""];
+				if (args.draft) createArgs.push("--draft");
+				if (args.base) createArgs.push(gitlab ? "--target-branch" : "--base", args.base);
+				const created = await run(tool, createArgs, w.path, signal, ALL_TIMEOUT);
 				const url = created.trim().split(/\s+/).find((part: string) => /^https?:\/\/\S+\/(pull|merge_requests)\/\d+/.test(part));
 				const number = url && /(\d+)$/.exec(url.split("?")[0])?.[1];
 				if (!url || !number) throw new Error(`PR created but its URL could not be verified: ${created.trim()}`);
@@ -703,10 +715,15 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			// everything-pushed already means removal loses nothing.
 			let prState = "";
 			if (row.pr) {
-				const view = await omp.exec("gh", ["pr", "view", row.pr.url, "--json", "state"], { timeout: CONFIG_TIMEOUT, signal });
+				const gl = /gitlab/i.test(row.pr.url);
+				const view = gl
+					? await omp.exec("glab", ["mr", "view", row.pr.url, "--output", "json"], { timeout: CONFIG_TIMEOUT, signal })
+					: await omp.exec("gh", ["pr", "view", row.pr.url, "--json", "state"], { timeout: CONFIG_TIMEOUT, signal });
 				if (view.code === 0) {
 					try {
-						prState = String(JSON.parse(view.stdout).state ?? "").toUpperCase();
+						const raw = String(JSON.parse(view.stdout).state ?? "");
+						// glab states are lowercase "opened"/"merged"/"closed".
+						prState = raw.toUpperCase().replace("OPENED", "OPEN");
 					} catch { prState = "unknown"; }
 				} else prState = "unknown";
 			}

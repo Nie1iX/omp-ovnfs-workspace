@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Fake glab for the workspace_pr harness: stateful mr view/create, logs every call.
+# Mirrors fake gh with GitLab shapes: iid/web_url, states opened/merged/closed,
+# URLs ending in /merge_requests/<n>.
+set -u
+printf 'glab %s
+' "$*" >> "${FAKE_GH_LOG:?}"
+state="${FAKE_GH_STATE:?}"
+mkdir -p "$state"
+if [[ "${1:-}" == "mr" && "${2:-}" == "view" ]]; then
+  target="${3:-}"
+  if [[ "$target" == *"/merge_requests/"* ]]; then
+    num="${target##*/merge_requests/}"
+    state_text="opened"
+    [[ -f "$state/mr-$num.state" ]] && state_text=$(cat "$state/mr-$num.state")
+    printf '{"iid":%s,"web_url":"%s","state":"%s"}\n' "$num" "$target" "$state_text"
+    exit 0
+  fi
+  branch="$target"
+  if [[ -f "$state/${branch//\//%}.mr" ]]; then
+    state_text="opened"
+    [[ -f "$state/mr-42.state" ]] && state_text=$(cat "$state/mr-42.state")
+    printf '{"iid":42,"web_url":"https://gitlab.local/fixture/repo/-/merge_requests/42","state":"%s"}\n' "$state_text"
+    exit 0
+  fi
+  echo "no merge requests found for branch $branch" >&2
+  exit 1
+fi
+if [[ "${1:-}" == "mr" && "${2:-}" == "create" ]]; then
+  head=""
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--source-branch" ]]; then head="$a"; fi
+    prev="$a"
+  done
+  if [[ -z "$head" ]]; then
+    echo "fake glab: missing --source-branch" >&2
+    exit 2
+  fi
+  touch "$state/${head//\//%}.mr"
+  echo "https://gitlab.local/fixture/repo/-/merge_requests/42"
+  exit 0
+fi
+echo "fake glab: unsupported invocation: $*" >&2
+exit 2
