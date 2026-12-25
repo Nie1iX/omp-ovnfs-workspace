@@ -332,7 +332,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 
 	async function matchCheckout(w: Workspace, signal?: AbortSignal) {
 		if (!(await inventory(w.source, signal)).some(row => same(w, row)) || await realpath(w.path) !== w.path) {
-			throw new Error(`Checkout missing or identity changed: ${w.path}. Nothing was removed.`);
+			throw new Error(`Checkout missing or identity changed: ${w.path}. Nothing was removed. If it was removed externally, call workspace_finish: it reconciles and clears the state.`);
 		}
 	}
 
@@ -386,7 +386,12 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			if (workspace) {
 				if (args.task) throw new Error("This session already owns a workspace; call workspace_start without task to re-enter it.");
 				const w = current(ctx);
-				await matchCheckout(w, signal);
+				try {
+					await matchCheckout(w, signal);
+				} catch (error) {
+					if (await stat(w.path).then(() => false, () => true)) throw new Error(`Checkout ${w.path} is gone; call workspace_finish first: it reconciles the externally removed checkout and clears the stale state.`);
+					throw error;
+				}
 				if ((await git(w.path, ["branch", "--show-current"], signal)).trim() !== w.branch) throw new Error(`Expected ${w.branch} at ${w.path}; scope unchanged.`);
 				if (!w.active) save(ctx, { ...w, active: true });
 				return entered(workspace!);
@@ -494,7 +499,26 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 
 	async function finish(ctx: ExtensionContext, action: Finish, signal?: AbortSignal) {
 		const w = current(ctx);
-		await matchCheckout(w, signal);
+		try {
+			await matchCheckout(w, signal);
+		} catch (error) {
+			// Reconciliation path: the checkout was removed outside the extension
+			// (plain ovnfs rm, manual cleanup). When its path is truly gone, the
+			// removal goal is already achieved and nothing can be preserved or
+			// inspected any more — the only correct move is to report what evidence
+			// of the task branch remains in the source and clear the stale state.
+			// Blocking instead soft-locks the session: this same integrity error
+			// hits every file tool while the workspace stays active.
+			if (await stat(w.path).then(() => false, () => true)) {
+				const tip = await omp.exec("git", ["rev-parse", "--verify", `refs/heads/${w.branch}`], { cwd: w.source, signal, timeout: CONFIG_TIMEOUT });
+				const evidence = tip.code === 0
+					? `branch ${w.branch} is preserved in the source at ${tip.stdout.trim()}`
+					: `the source has no branch ${w.branch}; uncommitted or unpublished work went with the checkout`;
+				save(ctx, undefined);
+				return `Checkout ${w.path} was already removed outside the extension. ${evidence}. Workspace state cleared; tools now use ${w.origin}.`;
+			}
+			throw error;
+		}
 		if ((await git(w.path, ["branch", "--show-current"], signal)).trim() !== w.branch) {
 			throw new Error(`Expected branch ${w.branch}; checkout retained.`);
 		}

@@ -228,6 +228,24 @@ await must("git", ["commit", "-qm", "agent change"], checkoutF);
 const finishF2 = await call("workspace_finish", { action: "keep-branch" }, ctx);
 check("F finish passes after commit", finishF2.includes("Workspace removed"), finishF2);
 
+// ---------- Scenario G: externally removed checkout reconciles ----------
+console.log("== scenario G: external removal reconciles ==");
+const startG = await call("workspace_start", { task: "golf" }, ctx);
+const checkoutG = startG.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
+check("G started", checkoutG.includes("omp-ws-golf"), startG);
+const nameG = checkoutG.split("/").pop() ?? "";
+await must("ovnfs", ["rm", nameG], SRC);
+// ovnfs rm returns before the mount teardown completes; wait for the path to go.
+{
+  const deadline = Date.now() + 10_000;
+  while (existsSync(checkoutG) && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
+}
+check("G externally removed", !existsSync(checkoutG), checkoutG);
+const finishG = await call("workspace_finish", { action: "keep-branch" }, ctx);
+check("G finish reconciles", finishG.includes("already removed outside the extension") && finishG.includes("Workspace state cleared"), finishG);
+const readAfter = await hook({ toolName: "read", input: { path: "src/main.ts" } }, ctx);
+check("G file tools unblocked after reconcile", readAfter === undefined, JSON.stringify(readAfter));
+
 // ---------- Scenario D: misuse guards ----------
 console.log("== scenario D: misuse guards ==");
 const badBase = await callExpectError("workspace_start", { task: "delta", base: "-rf" }, ctx);
