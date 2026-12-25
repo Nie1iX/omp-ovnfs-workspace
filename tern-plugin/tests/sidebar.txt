@@ -1,0 +1,8 @@
+ready
+style rail
+tabs vertical
+wait 800
+shot sidebar
+click ".omp-ws-head"
+wait 800
+shot sidebar-panel-open

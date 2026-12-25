@@ -1,0 +1,6 @@
+ready
+widgets set omp-workspaces/workspaces
+wait 600
+click "footer#widgetbar .wg"
+wait 800
+shot after-click

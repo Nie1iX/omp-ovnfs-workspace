@@ -45,10 +45,26 @@ The same host half also offers an **OMP Workspaces widget** for Tern's widget
 bar (palette › **Edit widgets…**, or `widgets set omp-workspaces/workspaces`):
 a compact `active/total · missing` line with a warning tone when checkouts
 went missing, and a hover card listing the workspaces — PR rows are links.
-Clicking the widget opens the panel. It updates every 5 seconds from the
-registry and shows up in every window attached to the host.
+Clicking the widget opens the panel as a tab. It updates every 5 seconds from
+the registry and shows up in every window attached to the host.
 
 ![OMP Workspaces widget card](docs/widget-card.png)
+
+### Session sidebar
+
+With vertical tabs / the Rail layout, the window half also mounts a
+**Workspaces** list into the session sidebar (`sidebar.panel`), below the
+tab list: the same workspace rows — state dot, task, project, PR number,
+age — with a heading `Workspaces · A/N active · M missing`. Click a row to
+open its PR (or copy its checkout path when it has none); click the heading
+to open the panel tab. The list updates every 5 seconds from the registry.
+
+In horizontal-tab layouts the sidebar is hidden by Tern itself; the panel
+tab and the widget cover those. The sidebar mount is the supported
+integration point: Tern's plugin API does not let a plugin replace the
+session/tab rows of the sidebar, only mount its own block there.
+
+![OMP Workspaces in the session sidebar](docs/sidebar.png)
 
 ## Requirements
 

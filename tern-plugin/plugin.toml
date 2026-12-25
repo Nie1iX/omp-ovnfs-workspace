@@ -10,3 +10,7 @@ window = "window.luau"
 [[blocks]]
 id = "panel"
 title = "OMP Workspaces"
+
+[ui.sidebar]
+entry = "sidebar.luau"
+styles = ["sidebar.css"]
