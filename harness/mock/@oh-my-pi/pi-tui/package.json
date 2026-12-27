@@ -1,0 +1,8 @@
+{
+  "name": "@oh-my-pi/pi-tui",
+  "version": "0.0.0-mock",
+  "type": "module",
+  "exports": {
+    "./driver/session": "./session.ts"
+  }
+}

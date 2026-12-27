@@ -94,6 +94,10 @@ Then, in an agent session, ask for a task workspace — or the agent enters one 
 direct edits to the primary checkout are blocked. In Tern, open the panel from the palette
 (**Open OMP workspaces**) or `alt+shift+cmd+w`.
 
+For an interactive OMP session in Tern, Files (when following the pane), the branch chip,
+and Review Changes follow the active workspace. Pausing or finishing restores the session's
+original folder in Tern without moving the OMP session itself.
+
 ## Verification harness
 
 `harness/` exercises the extension end to end against fixture repositories — lifecycle,

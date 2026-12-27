@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
+import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, Settings, ToolSession } from "@oh-my-pi/pi-coding-agent";
-// Host-internal hooks: OMP 19.8.14 exposes no public per-root LSP shutdown or
-// standalone selective-commit tool. Both are version-fragile host dependencies.
+// Host-internal APIs for selective commit, per-root LSP shutdown, and raw TUI output.
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { shutdownStaleClients } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 
 const ENTRY = "ovnfs-workspace/v1";
 const CONFIG_TIMEOUT = 15_000;
@@ -185,6 +186,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	const registryDir = `${homedir()}/.omp/agent/ovnfs-workspaces`;
 	const registryFile = (name: string) => join(registryDir, `${name}.json`);
 	let workspace: Workspace | undefined;
+	let announcedTernCheckout: string | undefined;
 	let origin: { cwd: string; root: string | null; protected: boolean } | undefined;
 	let mainWrites: "off" | "once" | "on" = "off";
 	let unscopedPolicy: UnscopedPolicy | undefined;
@@ -294,6 +296,19 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		ctx.ui.setStatus(ENTRY, workspace ? `${workspace.active ? "workspace" : "workspace paused"}: ${workspace.branch}${workspace.pr ? ` (PR #${workspace.pr.number})` : ""}` : undefined);
 	}
 
+	function followsTern(ctx: ExtensionContext) {
+		return ctx.agent.kind === "main" && ctx.mode === "tui" && ctx.hasUI &&
+			process.stdout.isTTY && process.env.TERM_PROGRAM?.toLowerCase() === "tern";
+	}
+
+	function reportTernCheckout(ctx: ExtensionContext, checkout?: string) {
+		if (checkout === announcedTernCheckout || !followsTern(ctx)) return;
+		// OSC 7 changes Tern's pane directory, not the OMP session's anchor.
+		const url = pathToFileURL(checkout ?? anchorOf(ctx));
+		writeTerminalSequence(`\x1b]7;file://${hostname()}${url.pathname}\x07`);
+		announcedTernCheckout = checkout;
+	}
+
 	function save(ctx: ExtensionContext, value: Workspace | undefined) {
 		omp.appendEntry(ENTRY, { owner: ctx.sessionManager.getSessionId(), workspace: value ?? null });
 		if (value?.name !== workspace?.name) currentDraft = undefined;
@@ -304,6 +319,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		verified = undefined;
 		if (!value?.active) lsp = undefined;
 		status(ctx);
+		reportTernCheckout(ctx, value?.active ? value.path : undefined);
 	}
 
 	function restore(_event: unknown, ctx: ExtensionContext) {
@@ -324,7 +340,11 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			break;
 		}
 		status(ctx);
-		if (!scoping(ctx)) return;
+		reportTernCheckout(ctx);
+		const restored = workspace;
+		const follow = restored?.active && followsTern(ctx);
+		const native = scoping(ctx);
+		if (!native && !follow) return;
 		// Reconcile the journal-restored execution root with the restored workspace
 		// state. The host already re-applied the header value when the directory is
 		// enterable; re-setting it here is a no-op then, and the mismatch cases are
@@ -333,9 +353,14 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		// outlived it (cannot happen through this extension, but cheap to heal).
 		void (async () => {
 			try {
-				if (workspace?.active && ctx.sessionManager.getExecutionRoot() === null) {
-					await scopeTo(ctx, await activeDir(ctx));
-				} else if (!workspace?.active && ctx.sessionManager.getExecutionRoot() !== null) {
+				if (restored?.active) {
+					const needsRoot = native && ctx.sessionManager.getExecutionRoot() === null;
+					if (!needsRoot && !follow) return;
+					const cwd = await activeDir(ctx);
+					if (workspace !== restored) return;
+					if (needsRoot) await scopeTo(ctx, cwd);
+					if (follow && workspace === restored) reportTernCheckout(ctx, restored.path);
+				} else if (native && ctx.sessionManager.getExecutionRoot() !== null) {
 					await scopeTo(ctx, null);
 				}
 			} catch (error) {
@@ -348,6 +373,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	omp.on("session_start", restore);
 	omp.on("session_switch", restore);
 	omp.on("session_branch", restore);
+	omp.on("session_shutdown", (_event, ctx) => reportTernCheckout(ctx));
 	omp.on("turn_start", () => {
 		verified = undefined;
 		// Registry heartbeat: updatedAt distinguishes a live paused workspace from
