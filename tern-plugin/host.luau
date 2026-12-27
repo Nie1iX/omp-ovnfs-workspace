@@ -389,10 +389,8 @@ tern.chrome.widget("workspaces", {
 	icon = "box",
 	styles = { "text", "bar" },
 	render = function()
-		local rows = widget_rows
-		if not rows or #rows == 0 then
-			return nil
-		end
+		local rows = widget_rows or {}
+		local summary = if widget_rows then #rows .. " workspaces" else "Workspaces unavailable"
 		local active, missing = 0, 0
 		for _, ws in rows do
 			if ws.missing then
@@ -401,14 +399,14 @@ tern.chrome.widget("workspaces", {
 				active += 1
 			end
 		end
-		local text = active .. "/" .. #rows .. " active"
+		local text = if #rows == 0 then summary else active .. "/" .. #rows .. " active"
 		if missing > 0 then
 			text = text .. " · " .. missing .. " missing"
 		end
 		local card: { WidgetCardRow } = { {
 			id = "toolbar",
 			heading = true,
-			text = #rows .. " workspaces",
+			text = summary,
 			actions = { { id = "expand", label = "Expand" }, { id = "sweep", label = "Sweep…" } },
 		} }
 		for i, ws in rows do
@@ -435,7 +433,7 @@ tern.chrome.widget("workspaces", {
 		end
 		return {
 			text = text,
-			tone = if missing > 0 then "warn" else "ok",
+			tone = if not widget_rows or missing > 0 then "warn" elseif #rows == 0 then "muted" else "ok",
 			value = if #rows > 0 then active / #rows else 0,
 			title = "OMP workspaces",
 			card = card,

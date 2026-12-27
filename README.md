@@ -44,7 +44,8 @@ minute), live process count per checkout, and heartbeat age. Keys: `↑↓`/`kj`
 The same host half also offers an **OMP Workspaces widget** for Tern's widget
 bar (palette › **Edit widgets…**, or `widgets set omp-workspaces/workspaces`):
 a compact `active/total · missing` line with a warning tone when checkouts
-went missing, and a hover card listing the workspaces — PR rows are links.
+went missing, or `0 workspaces` when the registry is empty. The hover card lists
+the workspaces, with links to their PRs.
 Clicking the widget pins the floating card without changing tabs. Click a workspace name to
 focus its owning OMP session, or **Expand** for the full panel in a floating block.
 **Sweep…** previews orphaned registry entries and asks before removing the confirmed records
