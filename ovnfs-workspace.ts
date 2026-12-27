@@ -293,7 +293,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	}
 
 	function status(ctx: ExtensionContext) {
-		ctx.ui.setStatus(ENTRY, workspace ? `${workspace.active ? "workspace" : "workspace paused"}: ${workspace.branch}${workspace.pr ? ` (PR #${workspace.pr.number})` : ""}` : undefined);
+		ctx.ui.setStatus(ENTRY, workspace?.active ? "in workspace" : undefined);
 	}
 
 	function followsTern(ctx: ExtensionContext) {
