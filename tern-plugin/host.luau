@@ -357,8 +357,8 @@ end
 
 -- The widget bar widget: one compact line for every window attached to
 -- this host — active/total, warning tone when a checkout went missing — and
--- a card listing the workspaces (PR rows are links). A click opens the
--- panel. Polling is independent of the panel block: the widget has to live
+-- a card listing the workspaces (PR rows are links). A click pins the card.
+-- Polling is independent of the panel block: the widget has to live
 -- even when no panel is open. The widget renders on the host, so it reaches
 -- every window attached to it, remote ones included.
 
@@ -407,7 +407,7 @@ tern.chrome.widget("workspaces", {
 		local card: { any } = { { heading = true, text = #rows .. " workspaces" } }
 		for i, ws in rows do
 			if i > 12 then
-				table.insert(card, { text = "+" .. (#rows - 12) .. " more — open the panel" })
+				table.insert(card, { text = "+" .. (#rows - 12) .. " more — Open OMP workspaces from the palette" })
 				break
 			end
 			local parts = { ws.source }
@@ -430,7 +430,6 @@ tern.chrome.widget("workspaces", {
 			tone = if missing > 0 then "warn" else "ok",
 			value = if #rows > 0 then active / #rows else 0,
 			title = "OMP workspaces",
-			command = "plugin.omp-workspaces.open",
 			card = card,
 		}
 	end,

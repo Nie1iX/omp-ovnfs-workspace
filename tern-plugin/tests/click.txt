@@ -1,6 +1,7 @@
 ready
 widgets set omp-workspaces/workspaces
-wait 600
-click "footer#widgetbar .wg"
-wait 800
+expect-node "#widgetbar .wg[data-widget='omp-workspaces/workspaces']"
+click "#widgetbar .wg[data-widget='omp-workspaces/workspaces']"
+expect-node ".wgc[data-widget='omp-workspaces/workspaces']"
+expect-node "#tabbar .tb-tabs > .kit-tab:only-child"
 shot after-click

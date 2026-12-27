@@ -45,8 +45,9 @@ The same host half also offers an **OMP Workspaces widget** for Tern's widget
 bar (palette › **Edit widgets…**, or `widgets set omp-workspaces/workspaces`):
 a compact `active/total · missing` line with a warning tone when checkouts
 went missing, and a hover card listing the workspaces — PR rows are links.
-Clicking the widget opens the panel as a tab. It updates every 5 seconds from
-the registry and shows up in every window attached to the host.
+Clicking the widget pins the floating card without changing tabs. The full panel is still
+available from **Open OMP workspaces** in the palette. The widget updates every 5 seconds
+from the registry and shows up in every window attached to the host.
 
 ![OMP Workspaces widget card](docs/widget-card.png)
 
@@ -55,8 +56,7 @@ the registry and shows up in every window attached to the host.
 A plugin's **window half** (commands, key bindings) runs on the machine
 showing the Tern window; its **host half** (the panel block, the widget)
 runs where the panes do. For a window attached to a remote host the widget
-and panel come from the host; the click opens the panel as a tab of the
-current host.
+and panel come from the host; clicking the widget pins the card in the current window.
 
 Install the plugin on **both** machines to get the full UI remotely:
 
@@ -68,8 +68,7 @@ tern plugin install github.com/Nie1iX/omp-ovnfs-workspace/tern-plugin
 ```
 
 Without it on the window machine, the host half still shows the panel block
-and widget, but window-side actions (click on the widget, palette command)
-are absent there.
+and the widget with its native card, but the palette command is absent there.
 
 ## Requirements
 
