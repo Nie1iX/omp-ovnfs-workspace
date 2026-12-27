@@ -14,13 +14,17 @@ force-removed.
 
 - **`workspace_start` / `workspace_finish`** — enter a checkout for a task, leave it at a
   terminal state. `finish` preserves committed work in the source repository by default
-  (`keep-branch`), refuses to drop dirty or in-use checkouts, and reconciles cleanly when a
-  checkout was already removed outside the extension instead of soft-locking the session.
-- **`workspace_pr`** — push the task branch and create or update the pull request without
-  tearing the workspace down. Idempotent: stays in the loop for the whole CI/review cycle.
-  Requires `gh` for creation; plain pushes work without it.
-- **`workspace_list` / `/workspace-list`** — every registered workspace across all agent
-  sessions on the machine: state, owner, branch, PR, live processes, missing checkouts.
+  (`keep-branch`), refuses to drop dirty or in-use checkouts, and clears stale records when
+  a checkout was already removed externally. `check` previews blockers and next steps
+  without changing anything. Finishing does not push or change the PR.
+- **`workspace_exit` / `workspace_resume`** — pause routing to the checkout or resume
+  the same checkout. Neither takes a task name or creates a new checkout.
+- **`workspace_pr`** — push the task branch and create or link a PR/MR via `gh` or `glab`
+  without tearing the workspace down. It records the link for the CI/review loop.
+  OSC 7 only tells Tern which checkout to show; it does not publish commits.
+- **`workspace_list` / `/workspace-list`** — shows the extension version loaded in this
+  session and the version last reported by each workspace owner, alongside state, branch,
+  PR, live processes, and missing checkouts. Older records may not report a version.
 - **`workspace_sweep` / `/workspace-sweep`** — read-only cleanup preview.
   **`/workspace-sweep --apply`** removes only registry entries whose checkouts are absent
   from both OVNFS and disk, with no live processes found and a verified free owner lease.

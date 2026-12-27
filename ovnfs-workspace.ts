@@ -11,10 +11,12 @@ import { shutdownStaleClients } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 
+// Bump on rollout; a running session must report the code it loaded, not the current Git HEAD.
+const EXTENSION_VERSION = "0.1.0";
 const ENTRY = "ovnfs-workspace/v1";
 const CONFIG_TIMEOUT = 15_000;
 const ALL_TIMEOUT = 120_000;
-const DIRECT: Readonly<Record<string, true>> = { workspace_start: true, workspace_exit: true, workspace_finish: true, workspace_commit: true, workspace_pr: true, workspace_list: true, workspace_sweep: true };
+const DIRECT: Readonly<Record<string, true>> = { workspace_start: true, workspace_resume: true, workspace_exit: true, workspace_finish: true, workspace_commit: true, workspace_pr: true, workspace_list: true, workspace_sweep: true };
 const UNSCOPED: Readonly<Record<string, true>> = { ast_edit: true, ast_grep: true, debug: true, eval: true, find: true, task: true };
 const READ_OPENABLE: Readonly<Record<string, true>> = { ast_grep: true, find: true };
 const URI = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -34,7 +36,7 @@ type Workspace = Checkout & {
 	active: boolean;
 	pr?: WorkspacePr;
 };
-type RegistryRow = Workspace & { version: 1; updatedAt: string };
+type RegistryRow = Workspace & { version: 1; updatedAt: string; extensionVersion?: string };
 type RegistryEntry = { row: RegistryRow; contents: string };
 type Finish = "check" | "keep-branch" | "land" | "discard";
 type UnscopedPolicy = "strict" | "read-open" | "open";
@@ -263,7 +265,7 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		mkdirSync(registryDir, { recursive: true });
 		const file = registryFile(w.name);
 		const temporary = `${file}.${process.pid}.tmp`;
-		const row: RegistryRow = { version: 1, ...w, updatedAt: new Date().toISOString() };
+		const row: RegistryRow = { version: 1, ...w, updatedAt: new Date().toISOString(), extensionVersion: EXTENSION_VERSION };
 		writeFileSync(temporary, `${JSON.stringify(row, null, 2)}\n`);
 		renameSync(temporary, file);
 	}
@@ -397,13 +399,13 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 
 	async function matchCheckout(w: Workspace, signal?: AbortSignal) {
 		if (!(await inventory(w.source, signal)).some(row => same(w, row)) || await realpath(w.path) !== w.path) {
-			throw new Error(`Checkout missing or identity changed: ${w.path}. Nothing was removed. If it was removed externally, call workspace_finish: it reconciles and clears the state.`);
+			throw new Error(`Checkout missing or identity changed: ${w.path}. Nothing was removed. If it was removed externally, call workspace_finish with action keep-branch to clear the stale state.`);
 		}
 	}
 
 	async function activeDir(ctx: ExtensionContext) {
 		const w = current(ctx);
-		if (!w.active) throw new Error("Workspace is paused; call workspace_start without task to re-enter it.");
+		if (!w.active) throw new Error("Workspace is paused; call workspace_resume to re-enter it.");
 		await (verified ??= matchCheckout(w));
 		const subdir = relative(w.source, await realpath(w.origin));
 		const cwd = subdir ? `${w.path}/${subdir}` : w.path;
@@ -440,28 +442,15 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	}
 
 	omp.registerTool({
-		name: "workspace_start", label: "Start workspace", description: "Before the first project edit: create and enter a new task's ovnfs checkout without moving this OMP session. Call alone. With no task, re-enter this session's existing paused workspace.",
+		name: "workspace_start", label: "Start workspace", description: "Before the first project edit: create and enter a new task's ovnfs checkout without moving this OMP session. Call alone. To re-enter an existing checkout, use workspace_resume instead.",
 		parameters: Type.Object({
-			task: Type.Optional(Type.String({ pattern: TASK.source })),
+			task: Type.String({ pattern: TASK.source }),
 			base: Type.Optional(Type.String({ description: "Start baseline: 'current' (default, exact source state incl. uncommitted work), 'origin' (fetch origin and branch from its default branch tip — clean MR base), or any explicit revision." })),
 			take: Type.Optional(Type.Array(Type.String(), { description: "Repository-relative paths to carry from the working tree into a rev-based checkout (ovnfs --take). Rarely needed: cache/local paths already follow their rules." })),
 		}), approval: "write", loadMode: "essential",
 		async execute(_id, args, signal, _update, ctx) {
 			single(ctx);
-			if (workspace) {
-				if (args.task) throw new Error("This session already owns a workspace; call workspace_start without task to re-enter it.");
-				const w = current(ctx);
-				try {
-					await matchCheckout(w, signal);
-				} catch (error) {
-					if (await stat(w.path).then(() => false, () => true)) throw new Error(`Checkout ${w.path} is gone; call workspace_finish first: it reconciles the externally removed checkout and clears the stale state.`);
-					throw error;
-				}
-				if ((await git(w.path, ["branch", "--show-current"], signal)).trim() !== w.branch) throw new Error(`Expected ${w.branch} at ${w.path}; scope unchanged.`);
-				if (!w.active) save(ctx, { ...w, active: true });
-				if (scoping(ctx)) await scopeTo(ctx, await activeDir(ctx));
-				return entered(workspace!);
-			}
+			if (workspace) throw new Error("This session already owns a workspace. Use workspace_resume to re-enter it or workspace_finish before starting a new task.");
 			if (!args.task || !TASK.test(args.task)) throw new Error("Provide a lowercase task slug (letters, digits, hyphens; up to 48 characters).");
 			const { root: source, protected: primary } = await originFor(anchorOf(ctx));
 			if (!source || !primary) throw new Error("Start from the primary Git checkout; do not nest task checkouts.");
@@ -511,14 +500,33 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	});
 
 	omp.registerTool({
-		name: "workspace_exit", label: "Pause workspace", description: "Return tool routing to the source directory without deleting the checkout. Call alone; workspace_start without task re-enters it.",
+		name: "workspace_resume", label: "Resume workspace", description: "Re-enter this session's existing workspace after workspace_exit. No arguments. Call alone. Does not create a checkout.",
+		parameters: Type.Object({}), approval: "write", loadMode: "essential",
+		async execute(_id, _args, signal, _update, ctx) {
+			single(ctx);
+			const w = current(ctx);
+			try {
+				await matchCheckout(w, signal);
+			} catch (error) {
+				if (await lstat(w.path).then(() => false, cause => errCode(cause) === "ENOENT")) throw new Error(`Checkout ${w.path} is gone; use workspace_finish with action keep-branch to clear the stale state.`);
+				throw error;
+			}
+			if ((await git(w.path, ["branch", "--show-current"], signal)).trim() !== w.branch) throw new Error(`Expected ${w.branch} at ${w.path}; scope unchanged.`);
+			if (!w.active) save(ctx, { ...w, active: true });
+			if (scoping(ctx)) await scopeTo(ctx, await activeDir(ctx));
+			return entered(w);
+		},
+	});
+
+	omp.registerTool({
+		name: "workspace_exit", label: "Pause workspace", description: "Return tool routing to the source directory without deleting the checkout. Call alone; workspace_resume re-enters it.",
 		parameters: Type.Object({}), approval: "read", loadMode: "essential",
 		async execute(_id, _args, _signal, _update, ctx) {
 			single(ctx);
 			const w = current(ctx);
 			if (scoping(ctx)) await scopeTo(ctx, null);
 			save(ctx, { ...w, active: false });
-			return text(`Workspace paused, kept at ${w.path}. Source file edits still require /workspace-main.`);
+			return text(`Workspace paused, kept at ${w.path}. Use workspace_resume to re-enter it. Source file edits still require /workspace-main.`);
 		},
 	});
 
@@ -577,19 +585,21 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			// of the task branch remains in the source and clear the stale state.
 			// Blocking instead soft-locks the session: this same integrity error
 			// hits every file tool while the workspace stays active.
-			if (await stat(w.path).then(() => false, () => true)) {
-				const tip = await omp.exec("git", ["rev-parse", "--verify", `refs/heads/${w.branch}`], { cwd: w.source, signal, timeout: CONFIG_TIMEOUT });
+			if (await lstat(w.path).then(() => false, cause => errCode(cause) === "ENOENT")) {
+				const missing = `Checkout ${w.path} is already missing.`;
+				if (action === "check") return `${missing} Nothing changed. Use workspace_finish with action keep-branch to clear the stale workspace record.`;
+				const tip = await omp.exec("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${w.branch}`], { cwd: w.source, signal, timeout: CONFIG_TIMEOUT });
 				const evidence = tip.code === 0
-					? `branch ${w.branch} is preserved in the source at ${tip.stdout.trim()}`
-					: `the source has no branch ${w.branch}; uncommitted or unpublished work went with the checkout`;
+					? `Local branch ${w.branch} remains in the source at ${tip.stdout.trim()}.`
+					: `${tip.code === 1 ? `No local branch ${w.branch} in the source.` : `Could not verify local branch ${w.branch} in the source.`} Check the remote or PR for any published work.`;
 				if (scoping(ctx)) await scopeTo(ctx, null);
 				save(ctx, undefined);
-				return `Checkout ${w.path} was already removed outside the extension. ${evidence}. Workspace state cleared; tools now use ${w.origin}.`;
+				return `${missing} It was removed outside the extension. ${evidence} Workspace state cleared; tools now use ${w.origin}.`;
 			}
 			throw error;
 		}
 		if ((await git(w.path, ["branch", "--show-current"], signal)).trim() !== w.branch) {
-			throw new Error(`Expected branch ${w.branch}; checkout retained.`);
+			throw new Error(`Expected branch ${w.branch}; checkout retained. Switch back to ${w.branch} in ${w.path} before retrying.`);
 		}
 		const { head, status: statusBefore, diff, dirtyPaths } = await inspectTask(w, signal);
 		if (action !== "check" && lsp) {
@@ -609,8 +619,14 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			...(dirtyPaths.length ? [`uncommitted task changes: ${dirtyPaths.join(", ")}`] : []),
 			...(users.length ? [`live processes: ${users.join(", ")}`] : []),
 		];
-		if (action === "check") return `Workspace ${w.path}: ${blockers.join("; ") || "clean and unused"}; ${head === w.base ? "no task commits" : `tip ${head}`}.`;
-		if (users.length || (action !== "discard" && blockers.length)) throw new Error(`Checkout retained at ${w.path}: ${blockers.join("; ")}.`);
+		const idleHint = "Close the listed shells or previews and retry when the checkout is idle.";
+		const nextSteps = [
+			dirtyPaths.length ? `Commit changes you want to keep with workspace_commit${w.active ? "" : " (call workspace_resume first)"}, then retry.` : "",
+			users.length ? idleHint : "",
+			blockers.length && w.active ? "Use workspace_exit if you want to leave the checkout in place." : "",
+		].filter(Boolean).join(" ");
+		if (action === "check") return `Workspace ${w.path}: ${blockers.join("; ") || "clean and unused"}; ${head === w.base ? "no task commits" : `tip ${head}`}. Nothing changed. ${nextSteps || "When ready, keep-branch removes the checkout and keeps any task commits locally; it does not push."}`;
+		if (users.length || (action !== "discard" && dirtyPaths.length)) throw new Error(`Checkout retained at ${w.path}: ${blockers.join("; ")}. ${nextSteps}`);
 
 		let preserved = "no task commits";
 		if (action === "land") {
@@ -636,13 +652,13 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 
 		await matchCheckout(w, signal);
 		const finalUsers = await checkoutUsers(w.path);
-		if (finalUsers.length) throw new Error(`Checkout retained: live processes ${finalUsers.join(", ")}. Work outcome: ${preserved}.`);
+		if (finalUsers.length) throw new Error(`Checkout retained: live processes ${finalUsers.join(", ")}. ${idleHint} Work outcome: ${preserved}.`);
 		if (action !== "discard") {
 			const finalHead = (await git(w.path, ["rev-parse", "HEAD"], signal)).trim();
 			const finalDiff = JSON.parse(await run("ovnfs", ["--json", "diff", w.name], w.source, signal, ALL_TIMEOUT));
 			if (finalHead !== head || JSON.stringify(finalDiff.changes) !== JSON.stringify(diff.changes) ||
 				await git(w.path, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], signal) !== statusBefore) {
-				throw new Error(`Checkout changed during finish; retained. Work outcome: ${preserved}.`);
+				throw new Error(`Checkout changed during finish; retained. Inspect it again with workspace_finish action check. Work outcome: ${preserved}.`);
 			}
 		}
 		signal?.throwIfAborted();
@@ -650,12 +666,12 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		if ((await inventory(w.source)).some(row => same(w, row))) throw new Error(`ovnfs still lists ${w.path}; checkout retained.`);
 		if (scoping(ctx)) await scopeTo(ctx, null);
 		save(ctx, undefined);
-		return `Workspace removed: ${w.path} (${preserved}). Tools now use ${w.origin}.`;
+		return `Workspace removed: ${w.path} (${preserved}). Tools now use ${w.origin}. No push or PR changes made by finish.`;
 	}
 
 	omp.registerTool({
-		name: "workspace_finish", label: "Finish workspace", description: "Call alone after verification. Default keep-branch preserves committed work in the source Git repository without changing its working tree. Dirty or in-use checkouts are kept. Use check for inspection only.",
-		parameters: Type.Object({ action: Type.Optional(Type.Union([Type.Literal("check"), Type.Literal("keep-branch")])) }), approval: "write", loadMode: "essential",
+		name: "workspace_finish", label: "Finish workspace", description: "Call alone when the checkout is no longer needed (merged, closed, or handed off). Use workspace_exit to pause without removing it. Default keep-branch preserves committed work locally and removes a clean, idle checkout; it does not push or change the PR.",
+		parameters: Type.Object({ action: Type.Optional(Type.Union([Type.Literal("check"), Type.Literal("keep-branch")], { description: "check: preview blockers without changing anything. keep-branch: finish, or clear a stale record if the checkout is already gone." })) }), approval: "write", loadMode: "essential",
 		async execute(_id, args, signal, _update, ctx) {
 			single(ctx);
 			return text(await finish(ctx, args.action ?? "keep-branch", signal));
@@ -870,7 +886,8 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 
 	async function listWorkspaces(ctx: ExtensionContext, detail: boolean, signal?: AbortSignal): Promise<string> {
 		const rows = readRegistry().map(({ row }) => row);
-		if (!rows.length) return "Workspace registry is empty.";
+		const loaded = `Workspace extension ${EXTENSION_VERSION} (loaded in this session)`;
+		if (!rows.length) return `${loaded}\nWorkspace registry is empty.`;
 		const me = ctx.sessionManager.getSessionId();
 		const bySource = new Map<string, RegistryRow[]>();
 		for (const row of rows) {
@@ -903,14 +920,15 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 				}
 			}
 			const updated = "updatedAt" in row && typeof row.updatedAt === "string" ? row.updatedAt.replace(/\.\d+Z$/, "Z") : "unknown time";
-			lines.push(`• ${row.name} — ${flags.filter(Boolean).join(" — ")}\n  ${row.branch} @ ${row.path}\n  updated ${updated}`);
+			const ownerVersion = typeof row.extensionVersion === "string" ? row.extensionVersion : "not reported";
+			lines.push(`• ${row.name} — ${flags.filter(Boolean).join(" — ")}\n  ${row.branch} @ ${row.path}\n  updated ${updated}; owner extension: ${ownerVersion}`);
 		}
 		const hint = rows.length && !detail ? "\nUse workspace_list with detail:true (or /workspace-list --detail) for ovnfs diff state." : "";
-		return `Workspace registry (${rows.length}):\n${lines.join("\n")}${hint}`;
+		return `${loaded}\nWorkspace registry (${rows.length}):\n${lines.join("\n")}${hint}`;
 	}
 
 	omp.registerTool({
-		name: "workspace_list", label: "List workspaces", description: "List all registered ovnfs workspaces across sessions: state, owner, branch, PR, live processes, checkout validity. Read-only.",
+		name: "workspace_list", label: "List workspaces", description: "List registered ovnfs workspaces, including state, owner, extension version, branch, PR, live processes, and checkout validity. Read-only.",
 		parameters: Type.Object({ detail: Type.Optional(Type.Boolean({ description: "Also compute the ovnfs diff state per workspace (slower)." })) }), approval: "read", loadMode: "essential",
 		async execute(_id, args, signal, _update, ctx) {
 			return text(await listWorkspaces(ctx, args.detail === true, signal));

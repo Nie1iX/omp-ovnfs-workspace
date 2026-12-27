@@ -155,7 +155,12 @@ const registryDir = `${process.env.HOME}/.omp/agent/ovnfs-workspaces`;
 const ctx = SRC;
 
 // ---------- Scenario A: current base lifecycle + PR ----------
-console.log("== scenario A: current base, rewrite hook, workspace_pr, finish ==");
+console.log("== scenario A: current base, rewrite hook, pause/resume, workspace_pr, finish ==");
+const emptyList = await call("workspace_list", {}, ctx);
+const loadedVersion = emptyList.match(/^Workspace extension (\d+\.\d+\.\d+) \(loaded in this session\)/)?.[1];
+check("A empty registry reports loaded extension version", Boolean(loadedVersion) && emptyList.includes("registry is empty"), emptyList);
+const noWorkspace = await callExpectError("workspace_resume", {}, ctx);
+check("A resume without an owned workspace refuses", /no owned workspace/.test(noWorkspace.error), noWorkspace.error);
 const startA = await call("workspace_start", { task: "alpha" }, ctx);
 check("A start active", startA.includes("Workspace active:"), startA);
 const checkoutA = startA.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
@@ -177,6 +182,24 @@ check("A registry file exists", registryFiles().includes(`${wsA}.json`), registr
 const rowA = JSON.parse(readFileSync(join(registryDir, `${wsA}.json`), "utf8"));
 check("A registry owner", rowA.owner === "harness-session-0001", rowA.owner);
 check("A registry branch", typeof rowA.branch === "string" && rowA.branch.startsWith("ws/alpha"), rowA.branch);
+
+await call("workspace_exit", {}, ctx);
+const paused = () => JSON.parse(readFileSync(join(registryDir, `${wsA}.json`), "utf8")).active === false;
+const unscopedRead = await hook({ toolName: "read", input: { path: "src/main.ts" } }, ctx);
+check("A pause clears routing but keeps the checkout", paused() && unscopedRead === undefined && existsSync(checkoutA));
+const secondStart = await callExpectError("workspace_start", { task: "beta" }, ctx);
+check("A starting another task points to resume and leaves checkout paused", /workspace_resume/.test(secondStart.error) && paused(), secondStart.error);
+await must("git", ["switch", "-c", "wrong-branch"], checkoutA);
+const wrongBranch = await callExpectError("workspace_resume", {}, ctx);
+check("A resume refuses the wrong branch and leaves checkout paused", /scope unchanged/.test(wrongBranch.error) && paused(), wrongBranch.error);
+const wrongFinish = await callExpectError("workspace_finish", {}, ctx);
+check("A finish tells which branch to restore without removing anything", wrongFinish.error.includes(`Switch back to ${rowA.branch}`) && existsSync(checkoutA), wrongFinish.error);
+await must("git", ["switch", rowA.branch], checkoutA);
+const nestedResume = await hook({ toolName: "workspace_resume", parentToolCallId: "parent", input: {} }, ctx);
+check("A resume cannot run through a parent tool", nestedResume?.block === true && paused(), JSON.stringify(nestedResume));
+const resumeA = await call("workspace_resume", {}, ctx);
+const resumedRead = await hook({ toolName: "read", input: { path: "src/main.ts" } }, ctx);
+check("A resume restores routing into the original checkout", resumeA.includes(checkoutA) && !paused() && resumedRead?.input?.path === join(checkoutA, "src", "main.ts"), resumeA);
 
 // dirty protection: workspace_pr must refuse with uncommitted changes
 writeFileSync(join(checkoutA, "feature.ts"), "export const feature = 1;\n");
@@ -201,10 +224,32 @@ check("A pr idempotent", prA2.includes("Existing PR #42"), prA2);
 // list shows the workspace with PR
 const listA = await call("workspace_list", {}, ctx);
 check("A list shows workspace", listA.includes("omp-ws-alpha") && listA.includes("this session") && listA.includes("PR #42"), listA);
+check("A list reports the owner's loaded version", Boolean(loadedVersion) && listA.includes(`owner extension: ${loadedVersion}`), listA);
+const pathA = join(registryDir, `${wsA}.json`);
+const { extensionVersion: _versionA, ...legacyA } = rowA2;
+writeFileSync(pathA, JSON.stringify(legacyA));
+const legacyList = await call("workspace_list", {}, ctx);
+check("A old registry row remains visible without inventing an owner version", legacyList.includes(wsA) && legacyList.includes("owner extension: not reported") && legacyList.includes(`Workspace extension ${loadedVersion}`), legacyList);
+
+const previewA = await call("workspace_finish", { action: "check" }, ctx);
+check("A finish check explains local-only preservation and keeps checkout", previewA.includes("clean and unused") && previewA.includes("does not push") && existsSync(checkoutA) && existsSync(pathA), previewA);
+const liveA = spawn("sh", ["-c", "echo ready; exec cat"], { cwd: checkoutA, stdio: ["pipe", "pipe", "ignore"] });
+const liveAClosed = new Promise(resolve => liveA.once("close", resolve));
+try {
+	await new Promise<void>((resolve, reject) => {
+		liveA.stdout.once("data", () => resolve());
+		liveA.once("error", reject);
+	});
+	const liveFinish = await callExpectError("workspace_finish", {}, ctx);
+	check("A finish identifies live processes and explains when to retry", liveFinish.error.includes(`live processes: ${liveA.pid}`) && liveFinish.error.includes("retry when the checkout is idle") && existsSync(checkoutA), liveFinish.error);
+} finally {
+	liveA.stdin.end();
+	await liveAClosed;
+}
 
 // finish keep-branch: branch preserved in source, checkout removed, registry cleaned
 const finishA = await call("workspace_finish", { action: "keep-branch" }, ctx);
-check("A finish removes workspace", finishA.includes("Workspace removed"), finishA);
+check("A finish removes workspace and reports no publication", finishA.includes("Workspace removed") && finishA.includes("No push or PR changes"), finishA);
 check("A registry cleaned", !registryFiles().includes(`${wsA}.json`), registryFiles().join(","));
 const sourceBranchTip = (await must("git", ["rev-parse", "--verify", `refs/heads/${rowA.branch}`], SRC)).trim();
 const checkoutHead = remoteBranches.match(new RegExp(`([0-9a-f]{40})\\s+refs/heads/${rowA.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`))?.[1];
@@ -244,8 +289,9 @@ const startF = await call("workspace_start", { task: "foxtrot" }, ctx);
 const checkoutF = startF.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
 check("F started", checkoutF.includes("omp-ws-foxtrot"), startF);
 appendFileSync(join(checkoutF, "src", "main.ts"), "// agent edit\n");
+await call("workspace_exit", {}, ctx);
 const finishF = await callExpectError("workspace_finish", { action: "keep-branch" }, ctx);
-check("F finish refuses agent dirt", /uncommitted task changes/i.test(finishF.error) && finishF.error.includes("src/main.ts"), finishF.error || finishF.out);
+check("F finish refuses agent dirt and explains how to commit from paused state", /uncommitted task changes/i.test(finishF.error) && finishF.error.includes("src/main.ts") && finishF.error.includes("workspace_commit (call workspace_resume first)") && existsSync(checkoutF), finishF.error || finishF.out);
 await must("git", ["add", "src/main.ts"], checkoutF);
 await must("git", ["commit", "-qm", "agent change"], checkoutF);
 const finishF2 = await call("workspace_finish", { action: "keep-branch" }, ctx);
@@ -257,6 +303,7 @@ const startG = await call("workspace_start", { task: "golf" }, ctx);
 const checkoutG = startG.match(/Workspace active: ([^\s]+)/)?.[1] ?? "";
 check("G started", checkoutG.includes("omp-ws-golf"), startG);
 const nameG = checkoutG.split("/").pop() ?? "";
+await call("workspace_exit", {}, ctx);
 await must("ovnfs", ["rm", nameG], SRC);
 // ovnfs rm returns before the mount teardown completes; wait for the path to go.
 {
@@ -264,8 +311,12 @@ await must("ovnfs", ["rm", nameG], SRC);
   while (existsSync(checkoutG) && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
 }
 check("G externally removed", !existsSync(checkoutG), checkoutG);
+const missingResume = await callExpectError("workspace_resume", {}, ctx);
+check("G resume points to finish without clearing the paused record", /workspace_finish/.test(missingResume.error) && registryFiles().includes(`${nameG}.json`), missingResume.error);
+const missingCheck = await call("workspace_finish", { action: "check" }, ctx);
+check("G check explains how to reconcile and leaves the record intact", missingCheck.includes("keep-branch") && registryFiles().includes(`${nameG}.json`), missingCheck);
 const finishG = await call("workspace_finish", { action: "keep-branch" }, ctx);
-check("G finish reconciles", finishG.includes("already removed outside the extension") && finishG.includes("Workspace state cleared"), finishG);
+check("G finish reconciles", finishG.includes("removed outside the extension") && finishG.includes("Workspace state cleared"), finishG);
 const readAfter = await hook({ toolName: "read", input: { path: "src/main.ts" } }, ctx);
 check("G file tools unblocked after reconcile", readAfter === undefined, JSON.stringify(readAfter));
 
