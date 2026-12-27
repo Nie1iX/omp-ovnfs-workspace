@@ -37,11 +37,8 @@
 	   OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. */
 	& [data-id='header-actions'] > .wgc-plugin-act:first-of-type {
 		right: 40px;
-		--omp-action-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M13.5 10.5 22 2M14.734 13.841a2 2 0 0 0-.314-2.42L12.58 9.58a2 2 0 0 0-2.421-.314l-7.657 4.461A1 1 0 0 0 2.3 15.3l6.403 6.403a1 1 0 0 0 1.571-.204zM7.699 10.7l5.602 5.601' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-
-		&::before {
-			inset: 3.5px;
-		}
+		/* Pad Lucide's tight viewBox to match the visible size of Expand. */
+		--omp-action-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 32 32'%3E%3Cpath d='M13.5 10.5 22 2M14.734 13.841a2 2 0 0 0-.314-2.42L12.58 9.58a2 2 0 0 0-2.421-.314l-7.657 4.461A1 1 0 0 0 2.3 15.3l6.403 6.403a1 1 0 0 0 1.571-.204zM7.699 10.7l5.602 5.601' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 	}
 
 	& [data-id='header-actions'] > .wgc-plugin-act:last-of-type {
