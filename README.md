@@ -49,7 +49,7 @@ the workspaces, with links to their PRs.
 Clicking the widget pins the floating card without changing tabs. Click a workspace name to
 focus its owning OMP session, or use the expand icon for the full panel in a
 centered preview, with a close button in its header.
-The trash icon (**Sweep…**) previews orphaned registry entries and asks before removing the confirmed records
+The broom icon (**Sweep…**) previews orphaned registry entries and asks before removing the confirmed records
 on the selected host. It requires the OMP extension installed there as shown below.
 The full panel is also available from **Open OMP workspaces** in the palette.
 
