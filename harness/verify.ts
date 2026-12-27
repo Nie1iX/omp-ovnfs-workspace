@@ -5,10 +5,11 @@
  * the tool_call rewrite hook directly — no model layer involved.
  */
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sessionLeases } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import factory from "../ovnfs-workspace.ts";
 
 const ROOT = mkdtempSync(join(tmpdir(), "omp-ws-harness-"));
@@ -41,15 +42,35 @@ async function must(command: string, args: string[], cwd: string) {
 // ---- mock ExtensionAPI ----
 const typeStub: unknown = new Proxy({}, { get: () => () => ({}) });
 const tools = new Map<string, { execute: CallableFunction }>();
+const commands = new Map<string, CallableFunction>();
 const listeners = new Map<string, CallableFunction[]>();
+const owner = "harness-session-0001";
+sessionLeases.set(owner, "held");
+let leaseProbe: (() => void) | undefined;
+let inventoryFailure = false;
 const journal: unknown[] = [];
 const omp = {
 	typebox: { Type: typeStub },
-	exec: (command: string, args: string[], opts: { cwd?: string; timeout?: number } = {}) => sh(command, args, opts.cwd ?? SRC),
+	exec(command: string, args: string[], opts: { cwd?: string; timeout?: number } = {}) {
+		if (command === "omp" && args.slice(0, 4).join(" ") === "session lease --json --") {
+			leaseProbe?.();
+			const ids = args.slice(4);
+			return Promise.resolve({ code: 0, stdout: JSON.stringify({
+				held: ids.filter(id => sessionLeases.get(id) === "held"),
+				unknown: ids.filter(id => sessionLeases.get(id) === "unknown"),
+			}), stderr: "" });
+		}
+		if (inventoryFailure && command === "ovnfs" && args.join(" ") === "--json ls") {
+			return Promise.resolve({ code: 1, stdout: "", stderr: "inventory offline" });
+		}
+		return sh(command, args, opts.cwd ?? SRC);
+	},
 	registerTool(def: { name: string }) {
 		tools.set(def.name, def as never);
 	},
-	registerCommand() {},
+	registerCommand(name: string, def: { handler: CallableFunction }) {
+		commands.set(name, def.handler);
+	},
 	on(event: string, handler: CallableFunction) {
 		listeners.set(event, [...(listeners.get(event) ?? []), handler]);
 	},
@@ -66,21 +87,21 @@ Object.assign(omp.pi, {
 	unwrapHashlineHeaderPath: piMock.unwrapHashlineHeaderPath,
 });
 
-function makeCtx(cwd: string) {
+function makeCtx(cwd: string, notify: (message: string) => void = () => {}) {
 	return {
 		cwd,
 		agent: { kind: "main", id: "Main" },
 		hasUI: false,
 		toolContext: { toolCall: { total: 1 } },
 		sessionManager: {
-			getSessionId: () => "harness-session-0001",
+			getSessionId: () => owner,
 			getArtifactsDir: () => null,
 			getSessionFile: () => null,
 			getEntries: () => journal,
 			getCwd: () => cwd,
 			getExecutionRoot: () => null,
 		},
-		ui: { setStatus: () => {}, notify: () => {}, confirm: async () => true },
+		ui: { setStatus: () => {}, notify, confirm: async () => true },
 		waitForIdle: async () => {},
 	} as never;
 }
@@ -261,27 +282,90 @@ await call("workspace_pr", { title: "Sweep test" }, ctx);
 const sweep1 = await call("workspace_sweep", {}, ctx);
 check("H sweep lists workspace", sweep1.includes(wsH), sweep1);
 check("H fresh owner is keep", sweep1.includes("keep") && sweep1.includes("owner session active"), sweep1);
-// Age the heartbeat and merge the PR: removal must become provably safe.
+// Simulate a closed owner, age the heartbeat, and merge the PR.
 const rowPathH = join(registryDir, wsH + ".json");
 const rowH = JSON.parse(readFileSync(rowPathH, "utf8"));
+rowH.owner = "closed-owner";
 rowH.updatedAt = new Date(Date.now() - 2 * 3600_000).toISOString();
 writeFileSync(rowPathH, JSON.stringify(rowH, null, 2));
 writeFileSync(join(process.env.FAKE_GH_STATE!, "pr-42.state"), "MERGED");
 const sweep2 = await call("workspace_sweep", {}, ctx);
 check("H merged+pushed+idle is remove candidate", sweep2.includes("REMOVE CANDIDATE") && sweep2.includes("all commits pushed") && sweep2.includes("merged"), sweep2);
-// Orphaned registry entry: checkout path never existed.
-writeFileSync(join(registryDir, "omp-ws-orphan-zed.json"), JSON.stringify({
-  version: 1, name: "omp-ws-orphan-zed", path: "/tmp/definitely-missing-omp-ws-orphan",
-  source: "/tmp/definitely-missing-src", base: "0".repeat(40), git: true, dirty: false,
-  created: new Date().toISOString(), touched: new Date().toISOString(), owner: "other-session",
-  origin: "/tmp/definitely-missing-src", branch: "ws/orphan-zed", sourceBranch: "main",
-  sourceTip: "0".repeat(40), active: true, updatedAt: new Date().toISOString(),
-}));
-const sweep3 = await call("workspace_sweep", {}, ctx);
-check("H orphan reported", sweep3.includes("ORPHANED") && sweep3.includes("checkout missing"), sweep3);
+function fakeRow(slug: string, fields: Record<string, unknown> = {}) {
+	const name = `omp-ws-orphan-${slug}`;
+	const row = { ...rowH, name, branch: `ws/orphan-${slug}`, path: join(ROOT, name), owner: slug, pr: undefined, ...fields };
+	const file = join(registryDir, `${name}.json`);
+	writeFileSync(file, JSON.stringify(row));
+	return { file, row };
+}
+async function sweepCommand(args: string) {
+	let out = "";
+	await commands.get("workspace-sweep")!(args, makeCtx(ctx, value => { out = value; }));
+	return out;
+}
+
+const orphan = fakeRow("absent", { source: join(ROOT, "missing-source") });
+const paused = fakeRow("paused", { active: false });
+const unknown = fakeRow("unknown");
+const changed = fakeRow("changed");
+const reappears = fakeRow("reappears");
+const disk = fakeRow("on-disk");
+const inventoryOnly = fakeRow("inventory", { path: checkoutH });
+const malformed = fakeRow("malformed", { version: 2 });
+const symlink = fakeRow("symlink");
+rmSync(symlink.file);
+symlinkSync(orphan.file, symlink.file);
+mkdirSync(disk.row.path);
+sessionLeases.set("paused", "held");
+sessionLeases.set("unknown", "unknown");
+
+const proc = fakeRow("live-process");
+mkdirSync(proc.row.path);
+const occupant = spawn("sh", ["-c", "echo ready; exec cat"], { cwd: proc.row.path, stdio: ["pipe", "pipe", "ignore"] });
+const ready = Promise.withResolvers<void>();
+occupant.once("error", ready.reject);
+occupant.stdout.once("data", () => ready.resolve());
+await ready.promise;
+rmdirSync(proc.row.path);
+try {
+	const preview = await sweepCommand("");
+	check("H preview identifies orphan without removing it", /orphan-absent — ORPHANED, eligible/.test(preview) && existsSync(orphan.file), preview);
+	const readOnly = await call("workspace_sweep", { apply: true }, ctx);
+	check("H read-only tool cannot apply", readOnly.includes("nothing was removed") && existsSync(orphan.file), readOnly);
+	const typo = await sweepCommand("--apply elsewhere");
+	check("H unexpected flags do not apply", typo.startsWith("Usage:") && existsSync(orphan.file), typo);
+
+	inventoryFailure = true;
+	const blocked = await sweepCommand("--apply");
+	check("H unavailable inventory blocks apply", blocked.includes("inventory offline") && existsSync(orphan.file), blocked);
+	inventoryFailure = false;
+	sessionLeases.delete(owner);
+	const disconnected = await sweepCommand("--apply");
+	check("H broker without current session blocks apply", disconnected.includes("Cannot verify ownership leases") && existsSync(orphan.file), disconnected);
+	sessionLeases.set(owner, "held");
+
+	const outside = fakeRow("outside-selection");
+	const selected = [orphan, paused, unknown, changed, reappears, disk, inventoryOnly, malformed, symlink, proc];
+	leaseProbe = () => {
+		if (sessionLeases.get("changed") === "held") appendFileSync(changed.file, "\n");
+		if (sessionLeases.get("reappears") === "held") mkdirSync(reappears.row.path);
+	};
+	const apply = await sweepCommand(`--apply ${[wsH, ...selected.map(({ row }) => row.name)].join(" ")}`);
+	check("H apply removes only the confirmed orphan", apply.includes("1 orphaned registry entry removed") && !existsSync(orphan.file), apply);
+	check("H another eligible orphan outside confirmation is kept", existsSync(outside.file), apply);
+	rmSync(outside.file);
+	check("H paused owner and unknown leases kept", existsSync(paused.file) && existsSync(unknown.file) && apply.includes("lease held") && apply.includes("lease unknown"), apply);
+	check("H on-disk checkout and inventory path collision kept", existsSync(disk.file) && existsSync(inventoryOnly.file) && apply.includes("path still exists") && apply.includes("path still in OVNFS"), apply);
+	check("H process in a deleted checkout keeps row", /orphan-live-process.*1 live process/.test(apply) && existsSync(proc.file), apply);
+	check("H rechecks changed row and reappearing checkout", existsSync(changed.file) && existsSync(reappears.file) && apply.includes("registry entry changed during sweep") && /orphan-reappears.*path still exists/.test(apply), apply);
+	check("H unsupported row version and symlink untouched", existsSync(malformed.file) && readdirSync(registryDir).includes(symlink.file.split("/").pop()!), apply);
+	check("H apply never removes existing clean checkout or branch", existsSync(rowPathH) && existsSync(checkoutH) && (await must("git", ["branch", "--show-current"], checkoutH)).trim() === rowH.branch, apply);
+} finally {
+	leaseProbe = undefined;
+	occupant.stdin.end();
+	for (const { file } of [paused, unknown, disk, inventoryOnly, malformed, symlink, changed, reappears, proc, orphan]) rmSync(file, { force: true });
+}
 await call("workspace_finish", { action: "keep-branch" }, ctx);
-// finish writes/removes registry rows; drop the fabricated orphan file too
-try { require("node:fs").unlinkSync(join(registryDir, "omp-ws-orphan-zed.json")); } catch {}
 
 // ---------- Scenario D: misuse guards ----------
 console.log("== scenario D: misuse guards ==");
@@ -330,6 +414,7 @@ writeFileSync(join(process.env.FAKE_GH_STATE!, "mr-42.state"), "merged");
 const wsI = checkoutI.split("/").pop() ?? "";
 const rowPathI = join(registryDir, wsI + ".json");
 const rowI = JSON.parse(readFileSync(rowPathI, "utf8"));
+rowI.owner = "closed-owner";
 rowI.updatedAt = new Date(Date.now() - 2 * 3600_000).toISOString();
 writeFileSync(rowPathI, JSON.stringify(rowI, null, 2));
 const sweepI = await call("workspace_sweep", {}, SRC2);

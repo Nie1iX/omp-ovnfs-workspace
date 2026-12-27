@@ -81,6 +81,7 @@ function registry.load_rows()
 					local pr = if type(data.pr) == "table" then data.pr else nil
 					table.insert(rows, {
 						key = data.name,
+						owner = if type(data.owner) == "string" and data.owner ~= "" then data.owner else nil,
 						task = registry.task_of(data.name),
 						branch = tostring(data.branch or ""),
 						source = registry.basename(tostring(data.source or "")),

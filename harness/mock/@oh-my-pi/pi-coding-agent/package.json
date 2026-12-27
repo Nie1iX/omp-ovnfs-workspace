@@ -5,6 +5,7 @@
   "exports": {
     ".": { "types": "./index.d.ts", "default": "./index.js" },
     "./commit/selective/prelude-definition": { "types": "./prelude.d.ts", "default": "./prelude.js" },
-    "./lsp/client": { "types": "./lsp-client.d.ts", "default": "./lsp-client.js" }
+    "./lsp/client": { "types": "./lsp-client.d.ts", "default": "./lsp-client.js" },
+    "./session/session-storage": { "types": "./index.d.ts", "default": "./index.js" }
   }
 }

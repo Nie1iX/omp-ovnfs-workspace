@@ -21,11 +21,11 @@ force-removed.
   Requires `gh` for creation; plain pushes work without it.
 - **`workspace_list` / `/workspace-list`** — every registered workspace across all agent
   sessions on the machine: state, owner, branch, PR, live processes, missing checkouts.
-- **`workspace_sweep` / `/workspace-sweep`** — evidence-based cleanup evaluation. A
-  workspace is a *remove candidate* only when removal provably loses nothing: no live
-  processes, no uncommitted dirt, no task commits or everything pushed to origin, and an idle
-  owner session. Everything else is kept with the blockers listed. **Sweep never removes
-  anything** — unknown never means removable.
+- **`workspace_sweep` / `/workspace-sweep`** — read-only cleanup preview.
+  **`/workspace-sweep --apply`** removes only registry entries whose checkouts are absent
+  from both OVNFS and disk, with no live processes found and a verified free owner lease.
+  Unknowns are kept. Sweep never removes checkouts, branches, or session journals.
+  Use `workspace_finish` for existing checkouts.
 - **Dirt detection with provenance** — your own uncommitted baseline changes are not "task
   dirt"; only divergence the task itself introduced gates pushing and finishing.
 - **A shared registry** (`~/.omp/agent/ovnfs-workspaces/*.json`) written atomically with a
@@ -45,9 +45,11 @@ The same host half also offers an **OMP Workspaces widget** for Tern's widget
 bar (palette › **Edit widgets…**, or `widgets set omp-workspaces/workspaces`):
 a compact `active/total · missing` line with a warning tone when checkouts
 went missing, and a hover card listing the workspaces — PR rows are links.
-Clicking the widget pins the floating card without changing tabs. The full panel is still
-available from **Open OMP workspaces** in the palette. The widget updates every 5 seconds
-from the registry and shows up in every window attached to the host.
+Clicking the widget pins the floating card without changing tabs. Click a workspace name to
+focus its owning OMP session, or **Expand** for the full panel in a floating block.
+**Sweep…** previews orphaned registry entries and asks before removing the confirmed records
+on the selected host. It requires the OMP extension installed there as shown below.
+The full panel is also available from **Open OMP workspaces** in the palette.
 
 ![OMP Workspaces widget card](docs/widget-card.png)
 
@@ -68,7 +70,8 @@ tern plugin install github.com/Nie1iX/omp-ovnfs-workspace/tern-plugin
 ```
 
 Without it on the window machine, the host half still shows the panel block
-and the widget with its native card, but the palette command is absent there.
+and the widget with its native card, but the card buttons and palette command need the
+window half.
 
 ## Requirements
 

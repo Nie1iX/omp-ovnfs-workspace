@@ -24,6 +24,7 @@ local POLL_MS = 3000
 
 type Ws = {
 	key: string,
+	owner: string?,
 	task: string,
 	branch: string,
 	source: string,
@@ -404,10 +405,15 @@ tern.chrome.widget("workspaces", {
 		if missing > 0 then
 			text = text .. " · " .. missing .. " missing"
 		end
-		local card: { any } = { { heading = true, text = #rows .. " workspaces" } }
+		local card: { WidgetCardRow } = { {
+			id = "toolbar",
+			heading = true,
+			text = #rows .. " workspaces",
+			actions = { { id = "expand", label = "Expand" }, { id = "sweep", label = "Sweep…" } },
+		} }
 		for i, ws in rows do
 			if i > 12 then
-				table.insert(card, { text = "+" .. (#rows - 12) .. " more — Open OMP workspaces from the palette" })
+				table.insert(card, { text = "+" .. (#rows - 12) .. " more — Expand to see all" })
 				break
 			end
 			local parts = { ws.source }
@@ -415,8 +421,10 @@ tern.chrome.widget("workspaces", {
 				table.insert(parts, "#" .. ws.pr)
 			end
 			table.insert(parts, age(ws.updated))
-			local row: any = {
-				label = ws.task,
+			local row: WidgetCardRow = {
+				id = ws.key,
+				label = if ws.owner then nil else ws.task,
+				actions = if ws.owner then { { id = "session", label = ws.task } } else nil,
 				text = table.concat(parts, " · "),
 				tone = if ws.missing then "warn" elseif ws.active then "ok" else "muted",
 			}
@@ -437,6 +445,85 @@ tern.chrome.widget("workspaces", {
 
 widget_rows = load_rows()
 widget_poll()
+
+local SWEEP_TIMEOUT_MS = 120000
+
+local function find_widget_row(key: string): Ws?
+	for _, ws in widget_rows or {} do
+		if ws.key == key then
+			return ws
+		end
+	end
+	return nil
+end
+
+tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
+	if ev.widget ~= "workspaces" then
+		return
+	end
+	local prefix = "tern-omp-workspaces:"
+	if ev.row == "toolbar" and (ev.act == "expand" or ev.act == "sweep") then
+		cx:open(prefix .. ev.act)
+	elseif ev.act == "session" and string.match(ev.row, "^omp%-ws%-[a-z0-9%-]+$") then
+		cx:open(prefix .. "session/" .. ev.row)
+	end
+end)
+
+tern.on("message", function(ev: HostMessage, _cx: EffectCx)
+	local data = ev.data
+	if type(data) ~= "table" then
+		return nil
+	end
+	if data.op == "workspace-owner" and type(data.key) == "string" then
+		local ws = find_widget_row(data.key)
+		return { owner = if ws then ws.owner else nil }
+	end
+	if data.op ~= "sweep" then
+		return nil
+	end
+	local command = "/workspace-sweep"
+	if data.names ~= nil then
+		if type(data.names) ~= "table" or #data.names == 0 then
+			return { error = "No registry entries confirmed." }
+		end
+		for _, name in data.names do
+			if type(name) ~= "string" or not string.match(name, "^omp%-ws%-[a-z0-9%-]+$") then
+				return { error = "Invalid workspace name." }
+			end
+		end
+		command ..= " --apply " .. table.concat(data.names, " ")
+	end
+	local home = tern.getenv("HOME") or ""
+	local agent_dir = tern.getenv("PI_CODING_AGENT_DIR") or (home .. "/.omp/agent")
+	local ext = agent_dir .. "/extensions/ovnfs-workspace.ts"
+	if not tern.fs.exists(ext) then
+		return { error = "Install the OMP workspace extension on this host first." }
+	end
+	local started, process = pcall(tern.process.run, { "omp", "--offline", "--trusted-extension", ext, "-p", command }, {
+		cwd = home,
+		timeout_ms = SWEEP_TIMEOUT_MS,
+	})
+	if not started then
+		return { error = "Could not start OMP on this host: " .. tostring(process) }
+	end
+	process:next(function(result, err)
+		if not result or result.status ~= 0 then
+			ev:reply({ error = err or "OMP could not run workspace cleanup." })
+			return
+		end
+		local ok, reply = pcall(tern.json.decode, result.stdout)
+		if not ok or type(reply) ~= "table" or type(reply.eligible) ~= "table" or type(reply.removed) ~= "table" then
+			ev:reply({ error = "This host needs an updated OMP workspace extension." })
+			return
+		end
+		if #reply.removed > 0 then
+			widget_rows = load_rows()
+			tern.chrome.refresh()
+		end
+		ev:reply(reply)
+	end)
+	return nil
+end)
 
 tern.block.define("panel", {
 	init = function(cx: BlockCx, _args: { string }, _saved: any): State

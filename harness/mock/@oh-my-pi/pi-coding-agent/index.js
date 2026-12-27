@@ -22,6 +22,21 @@ export class Settings {
 
 export const LSP_READONLY_ACTIONS = new Set(["definition", "references", "hover", "symbols", "diagnostics"]);
 
+export const sessionLeases = new Map();
+
+export function tryAcquireSessionLease(id) {
+	if (sessionLeases.has(id)) return null;
+	sessionLeases.set(id, "held");
+	return {
+		assertHeld() {
+			if (sessionLeases.get(id) !== "held") throw new Error("Lease lost");
+		},
+		release() {
+			sessionLeases.delete(id);
+		},
+	};
+}
+
 export function unwrapHashlineHeaderPath(path) {
 	return path;
 }

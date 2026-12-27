@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { homedir, hostname } from "node:os";
@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, Settings, To
 // Host-internal APIs for selective commit, per-root LSP shutdown, and raw TUI output.
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { shutdownStaleClients } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 
 const ENTRY = "ovnfs-workspace/v1";
@@ -33,7 +34,8 @@ type Workspace = Checkout & {
 	active: boolean;
 	pr?: WorkspacePr;
 };
-type RegistryRow = Workspace & { version: number; updatedAt: string };
+type RegistryRow = Workspace & { version: 1; updatedAt: string };
+type RegistryEntry = { row: RegistryRow; contents: string };
 type Finish = "check" | "keep-branch" | "land" | "discard";
 type UnscopedPolicy = "strict" | "read-open" | "open";
 type Args = Record<string, unknown>;
@@ -214,7 +216,10 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	async function inventory(cwd: string, signal?: AbortSignal): Promise<Checkout[]> {
 		const result = JSON.parse(await run("ovnfs", ["--json", "ls"], cwd, signal));
 		if (result.checkouts === null) return [];
-		if (!Array.isArray(result.checkouts)) throw new Error("Unexpected ovnfs inventory reply.");
+		if (!Array.isArray(result.checkouts) || result.checkouts.some((item: Checkout | null) =>
+			!item || [item.name, item.path, item.source, item.created].some(value => typeof value !== "string" || !value))) {
+			throw new Error("Unexpected ovnfs inventory reply.");
+		}
 		return result.checkouts;
 	}
 
@@ -271,25 +276,26 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		}
 	}
 
-	async function readRegistry(): Promise<RegistryRow[]> {
-		let files: string[];
+	function readRegistry(): RegistryEntry[] {
+		let files;
 		try {
-			files = readdirSync(registryDir);
+			files = readdirSync(registryDir, { withFileTypes: true });
 		} catch (error) {
 			if (errCode(error) === "ENOENT") return [];
 			throw error;
 		}
-		const rows: RegistryRow[] = [];
+		const entries: RegistryEntry[] = [];
 		for (const file of files) {
-			if (!file.endsWith(".json")) continue;
+			if (!file.isFile() || !file.name.endsWith(".json")) continue;
 			try {
-				const parsed: unknown = JSON.parse(readFileSync(join(registryDir, file), "utf8"));
-				if (parsed && typeof parsed === "object" && savedWorkspace(parsed)) rows.push(parsed as RegistryRow);
+				const contents = readFileSync(join(registryDir, file.name), "utf8");
+				const row = JSON.parse(contents) as RegistryRow;
+				if (savedWorkspace(row) && row.version === 1 && row.owner && file.name === `${row.name}.json`) entries.push({ row, contents });
 			} catch {
-				// A half-written or foreign record is skipped, never fatal.
+				// An unreadable, malformed or foreign record is never eligible for cleanup.
 			}
 		}
-		return rows;
+		return entries;
 	}
 
 	function status(ctx: ExtensionContext) {
@@ -712,31 +718,106 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 		},
 	});
 
-	// Evidence-based cleanup evaluation, after Orca's sweep: a workspace is a
-	// removal candidate only when removal provably loses nothing — no live
-	// processes, no uncommitted dirt, and either no task commits or every commit
-	// already pushed to origin — AND its owner session is idle (stale heartbeat),
-	// so removal does not pull the workspace from under active work. Everything
-	// else is keep, with the evidence listed. Unknown never means removable, and
-	// sweep never removes anything itself.
 	const SWEEP_STALE_MS = 15 * 60 * 1000;
 
-	async function sweepWorkspaces(ctx: ExtensionContext, signal?: AbortSignal): Promise<string> {
-		const rows = await readRegistry();
-		if (!rows.length) return "Workspace registry is empty; nothing to sweep.";
-		const me = ctx.sessionManager.getSessionId();
-		const bySource = new Map<string, RegistryRow[]>();
-		for (const row of rows) {
-			const group = bySource.get(row.source) ?? [];
-			group.push(row);
-			bySource.set(row.source, group);
+	async function sessionLeases(cwd: string, me: string, owners: string[], signal?: AbortSignal) {
+		const report = JSON.parse(await run("omp", ["session", "lease", "--json", "--", me, ...owners], cwd, signal));
+		if (!Array.isArray(report?.held) || !Array.isArray(report.unknown) ||
+			[...report.held, ...report.unknown].some(id => typeof id !== "string") ||
+			!report.held.includes(me) || report.unknown.includes(me)) {
+			throw new Error("Cannot verify ownership leases against this session's broker.");
 		}
-		const inventories = new Map<string, Checkout[]>();
-		for (const source of bySource.keys()) inventories.set(source, await inventory(source, signal).catch(() => []));
-		const users = await scanCheckoutUsers(rows.map(row => row.path)).catch(() => new Map<string, string[]>());
+		return { held: new Set<string>(report.held), unknown: new Set<string>(report.unknown) };
+	}
+
+	function orphanPathBlocker(row: RegistryRow, checkouts: Checkout[]) {
+		if (checkouts.some(item => item.name === row.name || item.path === row.path)) return "checkout name or path still in OVNFS";
+		try {
+			lstatSync(row.path);
+			return "checkout path still exists";
+		} catch (error) {
+			if (errCode(error) !== "ENOENT") return `checkout path unknown: ${message(error)}`;
+		}
+	}
+
+	async function removeOrphan(entry: RegistryEntry, cwd: string, me: string, signal?: AbortSignal) {
+		const { row, contents } = entry;
+		const lease = tryAcquireSessionLease(row.owner);
+		if (!lease) throw new Error("owner session took the lease");
+		let releaseWarning = "";
+		try {
+			const checkouts = await inventory(cwd, signal);
+			if ((await scanCheckoutUsers([row.path])).get(row.path)?.length) throw new Error("checkout acquired live processes");
+			// A reservation can be local-only when the broker is offline. Verify it from another process.
+			const { held, unknown } = await sessionLeases(cwd, me, [row.owner], signal);
+			if (!held.has(row.owner) || unknown.has(row.owner)) throw new Error("owner lease reservation could not be verified");
+			lease.assertHeld();
+			signal?.throwIfAborted();
+			const blocker = orphanPathBlocker(row, checkouts);
+			if (blocker) throw new Error(blocker);
+			const file = registryFile(row.name);
+			if (!lstatSync(file).isFile() || readFileSync(file, "utf8") !== contents) throw new Error("registry entry changed during sweep");
+			unlinkSync(file);
+		} finally {
+			try {
+				lease.release();
+			} catch (error) {
+				releaseWarning = `; could not confirm lease release: ${message(error)}`;
+			}
+		}
+		return releaseWarning;
+	}
+
+	async function sweepWorkspaces(ctx: ExtensionContext, apply: boolean, signal?: AbortSignal, names?: ReadonlySet<string>) {
+		const rows = readRegistry();
+		const entries = names ? rows.filter(({ row }) => names.has(row.name)) : rows;
+		const eligible: string[] = [];
+		const removed: string[] = [];
+		if (!entries.length) return { report: "No matching workspace registry entries.", eligible, removed };
+		const me = ctx.sessionManager.getSessionId();
+		const cwd = anchorOf(ctx);
+		let checkouts, users, leases;
+		try {
+			checkouts = await inventory(cwd, signal);
+			users = await scanCheckoutUsers(entries.map(({ row }) => row.path));
+			leases = await sessionLeases(cwd, me, [...new Set(entries.map(({ row }) => row.owner))].filter(owner => owner !== me), signal);
+		} catch (error) {
+			const blocked = message(error);
+			return { report: `Workspace sweep blocked: ${blocked} Nothing was removed.`, eligible, removed, blocked };
+		}
 		const lines: string[] = [];
-		for (const row of rows.sort((a, b) => a.name < b.name ? -1 : 1)) {
-			const exists = (inventories.get(row.source) ?? []).some(item => same(row, item));
+		for (const entry of entries.sort((a, b) => a.row.name < b.row.name ? -1 : 1)) {
+			const { row } = entry;
+			const exists = checkouts.some(item => same(row, item));
+			const blockers: string[] = [];
+			const processes = users.get(row.path) ?? [];
+			if (processes.length) blockers.push(`${processes.length} live process${processes.length === 1 ? "" : "es"}`);
+			if (leases.unknown.has(row.owner)) blockers.push("owner session lease unknown");
+			else if (row.owner === me || leases.held.has(row.owner)) blockers.push("owner session active (lease held)");
+			if (!exists) {
+				const pathBlocker = orphanPathBlocker(row, checkouts);
+				if (pathBlocker) {
+					lines.push(`• ${row.name} — keep — ${pathBlocker}`);
+				} else if (blockers.length) {
+					lines.push(`• ${row.name} — ORPHANED, kept — checkout missing; ${blockers.join("; ")}`);
+				} else if (!apply) {
+					eligible.push(row.name);
+					lines.push(`• ${row.name} — ORPHANED, eligible — checkout missing; owner lease free; no live processes found`);
+				} else {
+					try {
+						const warning = await removeOrphan(entry, cwd, me, signal);
+						removed.push(row.name);
+						lines.push(`• ${row.name} — removed orphaned registry entry${warning}`);
+					} catch (error) {
+						lines.push(`• ${row.name} — ORPHANED, kept — ${message(error)}`);
+					}
+				}
+				continue;
+			}
+			if (apply || ctx.mode === "print") {
+				lines.push(`• ${row.name} — keep — checkout still exists`);
+				continue;
+			}
 			// PR state is context for the recommendation, not a safety gate:
 			// everything-pushed already means removal loses nothing.
 			let prState = "";
@@ -753,21 +834,10 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 					} catch { prState = "unknown"; }
 				} else prState = "unknown";
 			}
-			if (!exists) {
-				const evidence = [
-					"checkout missing",
-					row.pr ? `PR #${row.pr.number} ${prState || "unknown"}` : "no PR recorded",
-				];
-				lines.push(`• ${row.name} — ORPHANED registry entry — ${evidence.join(" — ")}
-  investigate before clearing: the owner session may still hold the workspace state`);
-				continue;
-			}
-			const blockers: string[] = [];
 			const evidence: string[] = [];
-			const processes = users.get(row.path) ?? [];
-			if (processes.length) blockers.push(`${processes.length} live process${processes.length === 1 ? "" : "es"}`);
-			const heartbeatMs = "updatedAt" in row ? Date.now() - new Date(row.updatedAt).getTime() : 0;
-			if (heartbeatMs < SWEEP_STALE_MS) blockers.push(`owner session active (heartbeat ${Math.max(1, Math.round(heartbeatMs / 60000))}m ago)`);
+			const heartbeatMs = Date.now() - Date.parse(row.updatedAt);
+			if (!Number.isFinite(heartbeatMs)) blockers.push("owner heartbeat unknown");
+			else if (heartbeatMs < SWEEP_STALE_MS) blockers.push(`recent owner heartbeat (${Math.max(1, Math.round(heartbeatMs / 60000))}m ago)`);
 			try {
 				const { head, dirtyPaths } = await inspectTask(row, signal);
 				if (dirtyPaths.length) blockers.push(`uncommitted changes: ${dirtyPaths.slice(0, 3).join(", ")}${dirtyPaths.length > 3 ? "…" : ""}`);
@@ -791,11 +861,15 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 			const why = blockers.length ? `blockers: ${blockers.join("; ")}` : `evidence: ${evidence.join("; ")}`;
 			lines.push(`• ${row.name} — ${verdict} — ${why}${row.owner === me ? " (this session)" : ""}`);
 		}
-		return `Workspace sweep (${rows.length}) — evaluation only, nothing was removed:\n${lines.join("\n")}\nRemoval stays manual: finish in the owner session, or verify and ovnfs rm yourself. Stale heartbeat is never deletion evidence on its own.`;
+		const result = apply
+			? `${removed.length} orphaned registry ${removed.length === 1 ? "entry" : "entries"} removed; no checkouts touched`
+			: "evaluation only, nothing was removed";
+		const hint = apply ? "" : "\nUse /workspace-sweep --apply to remove eligible registry entries only. Existing checkouts still require workspace_finish.";
+		return { report: `Workspace sweep (${entries.length}) — ${result}:\n${lines.join("\n")}${hint}`, eligible, removed };
 	}
 
 	async function listWorkspaces(ctx: ExtensionContext, detail: boolean, signal?: AbortSignal): Promise<string> {
-		const rows = await readRegistry();
+		const rows = readRegistry().map(({ row }) => row);
 		if (!rows.length) return "Workspace registry is empty.";
 		const me = ctx.sessionManager.getSessionId();
 		const bySource = new Map<string, RegistryRow[]>();
@@ -844,18 +918,30 @@ export default function ovnfsWorkspace(omp: ExtensionAPI) {
 	});
 
 		omp.registerTool({
-		name: "workspace_sweep", label: "Sweep workspaces", description: "Evidence-based cleanup evaluation across all registered workspaces: which are provably safe to remove (no processes, no uncommitted dirt, everything pushed, owner idle) and why the rest are kept. Removes nothing. Call when the user asks what can be cleaned up.",
+		name: "workspace_sweep", label: "Sweep workspaces", description: "Read-only cleanup evaluation across all registered workspaces. Shows eligible orphaned registry entries and manual checkout cleanup candidates, with blockers. Removes nothing.",
 		parameters: Type.Object({}), approval: "read", loadMode: "essential",
 		async execute(_id, _args, signal, _update, ctx) {
 			single(ctx);
-			return text(await sweepWorkspaces(ctx, signal));
+			return text((await sweepWorkspaces(ctx, false, signal)).report);
 		},
 	});
 
 	omp.registerCommand("workspace-sweep", {
-		description: "Evaluate every registered workspace for provably safe removal (nothing is removed)",
-		handler: async (_args, ctx) => {
-			ctx.ui.notify(await sweepWorkspaces(ctx), "info");
+		description: "Preview workspace cleanup; --apply removes verified orphaned registry entries only",
+		handler: async (args, ctx) => {
+			const [option, ...names] = args.trim().split(/\s+/);
+			if ((option && option !== "--apply") || names.some(name => !/^omp-ws-[a-z0-9-]+$/.test(name))) {
+				ctx.ui.notify("Usage: /workspace-sweep [--apply [workspace names…]]", "warning");
+				return;
+			}
+			await ctx.waitForIdle();
+			const result = await sweepWorkspaces(ctx, option === "--apply", undefined, names.length ? new Set(names) : undefined);
+			if (ctx.mode === "print") {
+				const { eligible, removed, blocked } = result;
+				process.stdout.write(`${JSON.stringify({ eligible, removed, blocked })}\n`);
+			} else {
+				ctx.ui.notify(result.report, "info");
+			}
 		},
 	});
 

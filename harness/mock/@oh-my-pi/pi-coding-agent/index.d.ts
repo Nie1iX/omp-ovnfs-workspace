@@ -15,4 +15,6 @@ export declare class Settings {
 	static loadReadOnly(): Promise<Settings>;
 }
 export declare const LSP_READONLY_ACTIONS: Set<string>;
+export declare const sessionLeases: Map<string, "held" | "unknown">;
+export declare function tryAcquireSessionLease(id: string): { assertHeld(): void; release(): void } | null;
 export declare function unwrapHashlineHeaderPath(path: string): string;
