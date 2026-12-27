@@ -6,6 +6,7 @@ description = "ovnfs workspaces of OMP agent sessions, from the shared registry.
 icon = "box"
 host = "host.luau"
 window = "window.luau"
+styles = ["workspaces.css"]
 
 [[blocks]]
 id = "panel"

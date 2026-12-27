@@ -55,8 +55,25 @@ local function expand(cx: WindowCx)
 	if not floated then
 		cx.layout:close(pane)
 		cx:toast("error", "Could not float OMP Workspaces", err)
+		return
 	end
+	cx.layout:focus(pane)
 end
+
+tern.command({
+	id = "dismiss-preview",
+	title = "Dismiss workspace preview",
+	block = KIND,
+	run = function(cx: WindowCx)
+		local pane = cx.session:focused()
+		local info = if pane then cx.session:pane(pane) else nil
+		if pane and info and info.floating then
+			cx.layout:close(pane)
+		end
+	end,
+})
+
+tern.bind("escape", "plugin.omp-workspaces.dismiss-preview")
 
 local function go_to_owner(cx: WindowCx, key: string)
 	local host = cx.hosts:current()

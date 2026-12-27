@@ -5,7 +5,11 @@ click "#widgetbar .wg[data-widget='omp-workspaces/workspaces']"
 expect-node ".wgc[data-widget='omp-workspaces/workspaces']"
 expect-node "#tabbar .tb-tabs > .kit-tab:only-child"
 shot after-click
-click ".wgc[data-widget='omp-workspaces/workspaces'] [data-id='toolbar'] button:first-of-type"
+click ".wgc[data-widget='omp-workspaces/workspaces'] [data-id='header-actions'] button:last-of-type"
 expect-node ".tn-float-card.pip .sf-list"
 expect-node "#tabbar .tb-tabs > .kit-tab:only-child"
 shot after-expand
+key Escape
+key Escape
+expect-node "#tabbar .tb-tabs > .kit-tab:only-child"
+shot after-dismiss

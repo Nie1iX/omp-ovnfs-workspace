@@ -404,10 +404,10 @@ tern.chrome.widget("workspaces", {
 			text = text .. " · " .. missing .. " missing"
 		end
 		local card: { WidgetCardRow } = { {
-			id = "toolbar",
+			id = "header-actions",
 			heading = true,
 			text = summary,
-			actions = { { id = "expand", label = "Expand" }, { id = "sweep", label = "Sweep…" } },
+			actions = { { id = "sweep", label = "Sweep…" }, { id = "expand", label = "Expand" } },
 		} }
 		for i, ws in rows do
 			if i > 12 then
@@ -460,7 +460,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
 		return
 	end
 	local prefix = "tern-omp-workspaces:"
-	if ev.row == "toolbar" and (ev.act == "expand" or ev.act == "sweep") then
+	if ev.row == "header-actions" and (ev.act == "expand" or ev.act == "sweep") then
 		cx:open(prefix .. ev.act)
 	elseif ev.act == "session" and string.match(ev.row, "^omp%-ws%-[a-z0-9%-]+$") then
 		cx:open(prefix .. "session/" .. ev.row)
